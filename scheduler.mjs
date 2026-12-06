@@ -96,6 +96,7 @@ function prepareHeaders(headers, { decoded = false, json = false } = {}) {
 export function createScheduler({ upstream, autocomplete, unloadTimeout = 45_000, log = console.log }) {
   const protectedKey = modelKey(autocomplete);
   const serialize = makeQueue();
+  let servingWithAutocomplete = false;
 
   async function native(path, signal, body, timeout = 5_000) {
     const deadline = AbortSignal.timeout(timeout);
@@ -185,7 +186,7 @@ export function createScheduler({ upstream, autocomplete, unloadTimeout = 45_000
         if (stop) throw new RequestError(409, "The Continue autocomplete model is reserved");
         body.keep_alive = -1;
         const complete = () => relay(req, res, target, signal, body);
-        if ((await residents(signal)).some((name) => modelKey(name) === protectedKey)) await complete();
+        if (servingWithAutocomplete || (await residents(signal)).some((name) => modelKey(name) === protectedKey)) await complete();
         else await serialize(signal, complete);
         return;
       }
@@ -211,6 +212,9 @@ export function createScheduler({ upstream, autocomplete, unloadTimeout = 45_000
         const temporary = embedding.has(route);
         if (temporary) body.keep_alive = 0;
         let restoreAutocomplete = false;
+        // Ollama can pause /api/ps while a new runner is initialized. A previously
+        // verified warm autocomplete request can go directly to the existing runner.
+        servingWithAutocomplete = protectedWasLoaded;
         try {
           await relay(req, res, target, signal, body, async () => {
             if (!protectedWasLoaded) return;
@@ -220,6 +224,7 @@ export function createScheduler({ upstream, autocomplete, unloadTimeout = 45_000
             }
           });
         } finally {
+          servingWithAutocomplete = false;
           if (temporary || restoreAutocomplete) {
             const running = await residents();
             await unload(running.filter((name) => modelKey(name) === requested));

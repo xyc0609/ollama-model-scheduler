@@ -17,16 +17,22 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function setup(t, { stalled = false } = {}) {
+async function setup(t, { stalled = false, delayNewRunner = false } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
   let releaseOld;
   const streamGate = new Promise((resolve) => { releaseOld = resolve; });
+  let initializing = false;
+  let markInitializing;
+  const newRunner = new Promise((resolve) => { markInitializing = resolve; });
   t.after(releaseOld);
   const endpoint = await listen(t, createServer(async (req, res) => {
     const json = (value) => res.end(JSON.stringify(value));
     if (req.url === "/api/tags") return json({ models: [small, first, second, embed].map((name) => ({ name })) });
-    if (req.url === "/api/ps") return json({ models: [...loaded].map((name) => ({ name })) });
+    if (req.url === "/api/ps") {
+      if (initializing) res.statusCode = 503;
+      return json({ models: [...loaded].map((name) => ({ name })) });
+    }
     const pieces = [];
     for await (const chunk of req) pieces.push(chunk);
     const body = JSON.parse(Buffer.concat(pieces).toString());
@@ -38,6 +44,12 @@ async function setup(t, { stalled = false } = {}) {
     assert.ok(loaded.size < 2 || loaded.has(body.model));
     loaded.add(body.model);
     events.push({ body, models: [...loaded] });
+    if (delayNewRunner && body.model === second) {
+      initializing = true;
+      markInitializing();
+      await streamGate;
+      initializing = false;
+    }
     if (body.stream) {
       res.write("one\n");
       await streamGate;
@@ -48,7 +60,7 @@ async function setup(t, { stalled = false } = {}) {
   }));
   const gateway = await listen(t, createScheduler({ upstream: endpoint, autocomplete: small, unloadTimeout: 250, log() {} }));
   const post = (path, body) => fetch(gateway + path, { method: "POST", body: JSON.stringify(body) });
-  return { loaded, events, post, releaseOld };
+  return { loaded, events, post, releaseOld, newRunner };
 }
 
 test("a second large request waits for the first stream and for confirmed unload", async (t) => {
@@ -91,4 +103,15 @@ test("an uninstalled name cannot evict the active model", async (t) => {
   const { events, post } = await setup(t);
   assert.equal((await post("/api/generate", { model: "not-installed", prompt: "hi" })).status, 404);
   assert.deepEqual(events, []);
+});
+
+test("warm autocomplete does not depend on /api/ps during another model's initialization", async (t) => {
+  const { post, newRunner, releaseOld } = await setup(t, { delayNewRunner: true });
+  const chat = post("/api/chat", { model: second, messages: [] });
+  await newRunner;
+  const result = await post("/api/generate", { model: small, prompt: "prefix" });
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).response, "OK");
+  releaseOld();
+  assert.equal((await chat).status, 200);
 });
