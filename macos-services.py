@@ -4,13 +4,15 @@ import argparse
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 AGENTS = Path.home() / "Library/LaunchAgents"
-LOGS = ROOT / "work"
+RUNTIME = Path.home() / "Library/Application Support/Ollama Residency Scheduler"
+LOGS = RUNTIME / "logs"
 OLLAMA = "/Applications/Ollama.app/Contents/Resources/ollama"
 NODE = "/usr/local/bin/node"
 DOMAIN = f"gui/{os.getuid()}"
@@ -23,7 +25,7 @@ JOBS = {
         {"OLLAMA_HOST": "127.0.0.1:11435", "OLLAMA_MAX_LOADED_MODELS": "2", "OLLAMA_NO_CLOUD": "1"},
     ),
     GATEWAY: (
-        [NODE, str(ROOT / "scheduler.mjs")],
+        [NODE, str(RUNTIME / "scheduler.mjs")],
         {"RESIDENCY_PORT": "11434", "RESIDENCY_BACKEND_PORT": "11435"},
     ),
 }
@@ -66,7 +68,7 @@ def config(label):
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 5,
-        "WorkingDirectory": str(ROOT),
+        "WorkingDirectory": str(RUNTIME),
         "StandardOutPath": str(LOGS / f"{label}.log"),
         "StandardErrorPath": str(LOGS / f"{label}.log"),
     }
@@ -85,7 +87,12 @@ def install():
         )
         if result.returncode == 0:
             raise RuntimeError(f"Port {port} is already in use")
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
     LOGS.mkdir(mode=0o700, exist_ok=True)
+    pending = RUNTIME / ".scheduler.mjs.installing"
+    shutil.copyfile(ROOT / "scheduler.mjs", pending)
+    pending.chmod(0o600)
+    pending.replace(RUNTIME / "scheduler.mjs")
     created = []
     started = []
     try:
