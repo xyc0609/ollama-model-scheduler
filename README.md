@@ -13,7 +13,7 @@ A local model residency and memory scheduler for Ollama on Apple Silicon. OpenCo
 3. Select the completion model in **Models**. The initial selection is `qwen2.5-coder:7b-base`. Other local models are discovered on demand. A group switch enables or disables one slot. All groups share the configured global limit.
 4. Close the window or quit the manager to leave the background service running. To uninstall, choose **Disable and restore previous service** before removing the app. Keep the installation backup until the original client connection has been verified. The installer re-enables the official background job if it suspended it. Restore any custom launcher you disabled yourself.
 
-The release candidate is ad-hoc signed for local testing. Developer ID signing and notarization are required for the intended public release. The platform tested so far is Apple Silicon macOS. The service is per user and starts at login.
+This preview is ad-hoc signed and has not been notarized by Apple. macOS may require an explicit first-open approval in Privacy & Security. The platform tested so far is Apple Silicon macOS. The service is per user and starts at login.
 
 ## Configuration, APIs and evidence
 

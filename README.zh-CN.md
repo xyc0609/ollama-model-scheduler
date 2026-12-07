@@ -17,6 +17,6 @@
 
 先选择「停用并恢复原服务」，再移除 App。安装器会核对旧服务的归属，保存原 LaunchAgent 并在停用时恢复。遇到未知的端口占用或已被修改的服务定义时会报告冲突。安装器会重新启用由它暂时停用的官方后台任务。自行关闭的其他启动项可在恢复原服务后重新开启。备份和运行记录保留在用户的 `~/Library/Application Support/Ollama Residency Manager/` 下。
 
-当前为本地测试候选版，使用 ad-hoc 签名。正式 Developer ID 签名和 Apple 公证尚待完成。支持范围及实测记录见 [验收报告](docs/validation.md)。[架构与配置](docs/architecture.md) · [API 兼容性](docs/compatibility.md) · [版本记录](CHANGELOG.md)
+当前为预览候选版，使用 ad-hoc 签名，尚未通过 Apple 公证。macOS 首次打开时可能需要在“隐私与安全性”中明确允许。支持范围及实测记录见 [验收报告](docs/validation.md)。[架构与配置](docs/architecture.md) · [API 兼容性](docs/compatibility.md) · [版本记录](CHANGELOG.md)
 
 [开源方案与许可证调研](docs/research.zh-CN.md)
