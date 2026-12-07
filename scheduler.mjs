@@ -177,7 +177,7 @@ export function createScheduler({
     return Boolean(lane.status().active || completionLane.status().active);
   }
 
-  async function native(path, signal, body, timeout = 5_000) {
+  async function nativeOnce(path, signal, body, timeout = 5_000) {
     const deadline = AbortSignal.timeout(timeout);
     const response = await fetch(upstream + path, {
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
@@ -197,6 +197,18 @@ export function createScheduler({
     return response.json();
   }
 
+  async function native(path, signal, body, timeout = 5000) {
+    try { return await nativeOnce(path,signal,body,timeout); }
+    catch (error) {
+      // An updater can replace the backend after its version probe succeeded.
+      // Repeat only read-only inventory, never inference or unload operations.
+      const transient = ["ECONNRESET","ECONNREFUSED","UND_ERR_SOCKET","EPIPE"].includes(error.cause?.code);
+      if (!transient || signal?.aborted || !["/api/tags","/api/show","/api/ps"].includes(path)) throw error;
+      startup.reset();
+      await startup.wait(signal ?? AbortSignal.timeout(20000));
+      return nativeOnce(path,signal,body,timeout);
+    }
+  }
   async function inventory(signal) {
     const { models } = await native("/api/tags", signal);
     if (!Array.isArray(models)) throw new RequestError(503, "Invalid installed model inventory");
@@ -609,7 +621,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", resolve);
+    const inherited=process.env.RESIDENCY_LISTEN_FD;
+    if (inherited === undefined) server.listen(port,"127.0.0.1",resolve);
+    else server.listen({fd:Number(inherited)},resolve);
   });
   try {
     await controlServer(join(dir, "control.sock"), server.control);

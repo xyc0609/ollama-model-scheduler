@@ -80,6 +80,7 @@ function formatJob(id, args, env) {
         Label: id,
         ProgramArguments: args,
         EnvironmentVariables: env,
+        ...(env.RESIDENCY_PORT ? {Sockets:{Gateway:{SockFamily:"IPv4",SockType:"stream",SockNodeName:"127.0.0.1",SockServiceName:Number(env.RESIDENCY_PORT)}}}:{}),
         RunAtLoad: true,
         KeepAlive: true,
         ThrottleInterval: 5,
@@ -187,6 +188,10 @@ async function install(p, b) {
     if (active.status !== 1 || active.stderr.trim())
       throw Error("Cannot verify whether clients are idle");
   }
+  const activator=join(runtime,"socket-launch");
+  const bundled=join(src,"../Helpers/socket-launch");
+  if(existsSync(bundled))copyFileSync(bundled,activator,constants.COPYFILE_EXCL);
+  else run("/usr/bin/xcrun",["clang","-Os","-Wall","-Werror",join(src,"macos/activate.c"),"-o",activator]);
   const entries = [];
   if (previous !== "legacy")
     entries.push([
@@ -196,7 +201,7 @@ async function install(p, b) {
     ]);
   entries.push([
     gateway,
-    [process.execPath, join(runtime, "scheduler.mjs")],
+    [activator, process.execPath, join(runtime, "scheduler.mjs")],
     { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b) },
   ]);
   const jobs = entries.map(([id, args, env]) => ({ id, xml: formatJob(id, args, env) }));
