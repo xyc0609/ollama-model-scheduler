@@ -1,0 +1,47 @@
+# Apple Silicon validation
+
+7 December 2026. Apple M4 Max, 128 GiB unified memory, macOS 27.2.1, Ollama 0.40.21 and Node 26.13.1. This is a local release candidate. All timings below are measurements from this host. The candidate was subsequently hardened for a completion-context change during initialization and for draining active requests before service handover. The table describes the measured core revision; final-package checks are recorded separately.
+
+## Single-backend comparison
+
+Native Ollama, Model Queue Proxy at commit `66fdbcc0da62411df512a4ccabd468558a16eadc`, and the residency gateway used the same backend, local weights and prompt sequences. Native and the reference proxy received explicit unload and confirmation between large models to maintain the machine's mutual-exclusion rule. Both proxies ran during the comparison. Quantization was BF16 for Qwen, MXFP8 for Muse and Q4_K_M for completion. All requests set a 2,048-token context and deterministic sampling. The large-model series was Qwen, Muse, Qwen, Muse; the first observation starts with an empty shared slot. Model weights can remain in the OS filesystem cache.
+
+| Client path | Warm FIM first token, median / P95 | Cold large-model first token including handover, median / P95 | Proxy peak RSS | Proxy peak sampled CPU |
+|---|---:|---:|---:|---:|
+| Native Ollama | 13.2 / 14.4 ms | 9.60 / 13.84 s | No proxy | No proxy |
+| Model Queue Proxy | 91.7 / 95.2 ms | 10.95 / 14.18 s | 27.7 MiB | 1.3% |
+| Residency Scheduler | 43.2 / 50.6 ms | 10.86 / 14.35 s | 94.0 MiB | 7.6% |
+
+Each path had ten warm completion calls and four cold large-model calls. P95 uses nearest rank; with four observations it is the largest observation. Run order was fixed. The controller observed 446 system process samples with a maximum gap of 389 ms. Every such sample retained the initial completion PID and contained at most one large MLX runner. Of 112 Ollama residency polls, 47 timed out during initialization. Both observations are retained because the API alone misses parts of the switch. Wired system memory ranged from 7.82 to 61.65 GiB. RSS and CPU figures refer to the proxy process only. The larger Node memory footprint and higher latency than native Ollama are tradeoffs. These samples cannot establish a universal speed advantage.
+
+[Aggregate readings](benchmark-arm64.json) · [Reference implementation](https://github.com/megamen32/ollama-model-queue-proxy/tree/66fdbcc0da62411df512a4ccabd468558a16eadc)
+
+## Reproduction
+
+Use an exclusive test window. The benchmark loads and unloads the named test models and leaves the completion model warm. Start the native Ollama backend on 11435 with `OLLAMA_MAX_LOADED_MODELS=2`, the candidate on 11434 pointed at that backend, and the pinned reference Python program with `OLLAMA_QUEUE_LISTEN_PORT=18737` and `OLLAMA_UPSTREAM_URL=http://127.0.0.1:11435`. All three listeners must be on loopback. Make sure an existing daily service does not already own these ports. Use the user services installer for normal use.
+
+```sh
+BENCH_OUTPUT="$PWD/work/benchmark" python3 tests/benchmark.py
+python3 scripts/summarize-benchmark.py work/benchmark
+```
+
+The script accepts `BENCH_NATIVE`, `BENCH_CANDIDATE`, `BENCH_REFERENCE`, `BENCH_Q`, `BENCH_M` and `BENCH_SMALL`. The published runner checks identify the macOS Ollama.app layout, the two large MLX runners and the llama.cpp completion model. Substituting a different backend family requires adapting that process monitor.
+
+## Functional evidence
+
+| Scenario | Result |
+|---|---|
+| Qwen ↔ Muse with warm completion | Both directions completed. Simultaneous requests for both large models and the completion model returned. No two large runners were observed. |
+| Actual clients | OpenCode sent `xhigh` and completed. While OpenCode loaded Qwen, real Continue in VS Code received six generated characters in 48 ms in one observed run and 61 ms in another. Automated editor acceptance of the suggestion was not established. |
+| Embedding and memory | Native embed and the installed opencode-mem embedding adapter returned 1,024 dimensions. BGE-M3 yielded the shared slot. Personal memory contents were not edited. |
+| AnythingLLM | The backend shipped with the installed desktop app answered a real workspace chat using a disposable database. |
+| Model discovery | The official create endpoint registered a unique local model based on BGE-M3; the candidate immediately identified the new manifest as embedding. The test removed only that fixture. No remote download was needed. |
+| Low headroom | On the real 128 GiB host, a 200 GiB reserve produced HTTP 507 before loading Qwen. Only the warm completion model remained. This exercises the real admission path; physical critical-pressure / OOM stress was not induced. |
+| Cancellation and reasoning | A real generation stream was closed after its first token. The next model completed. Native chat returned a nonempty thinking field and OpenAI chat returned the requested structured tool call. |
+| Idle policy | OpenAI chat on this Ollama build released its shared model after configuring a two-second idle period. The completion model remained available. |
+| Independent UI and service | Closing the native window and exiting the app left the service responsive. The captured dashboard uses a live Unix-socket status response. |
+| Installation and recovery | The DMG was mounted read-only and its app copied into a clean installation directory. Migrating the legacy gateway retained its backend and completion model. After SIGKILL, launchd started a different gateway PID, the API answered, and uninstall restored the original gateway plist byte-for-byte. |
+
+## Release gates
+
+The app uses local ad-hoc signing. No Developer ID Application identity was available during the signing check. Public notarization, publication, an external clean-Mac install and a remote GitHub Actions run are outstanding. Intel Mac, Linux and Windows are unqualified. Native Ollama updates and future OpenCode versions require repeat qualification. Power-cycle observations are recorded separately when the kernel and user login confirm them.

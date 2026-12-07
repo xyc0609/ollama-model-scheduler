@@ -13,7 +13,10 @@ const embed = "embed:latest";
 async function listen(t, server) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
   return `http://127.0.0.1:${server.address().port}`;
 }
 
@@ -21,46 +24,73 @@ async function setup(t, { stalled = false, delayNewRunner = false } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
   let releaseOld;
-  const streamGate = new Promise((resolve) => { releaseOld = resolve; });
+  const streamGate = new Promise((resolve) => {
+    releaseOld = resolve;
+  });
   let initializing = false;
   let markInitializing;
-  const newRunner = new Promise((resolve) => { markInitializing = resolve; });
+  const newRunner = new Promise((resolve) => {
+    markInitializing = resolve;
+  });
   t.after(releaseOld);
-  const endpoint = await listen(t, createServer(async (req, res) => {
-    const json = (value) => res.end(JSON.stringify(value));
-    if (req.url === "/api/tags") return json({ models: [small, first, second, embed].map((name) => ({ name })) });
-    if (req.url === "/api/ps") {
-      if (initializing) res.statusCode = 503;
-      return json({ models: [...loaded].map((name) => ({ name })) });
-    }
-    const pieces = [];
-    for await (const chunk of req) pieces.push(chunk);
-    const body = JSON.parse(Buffer.concat(pieces).toString());
-    if (req.url === "/api/generate" && body.keep_alive === 0 && !body.prompt) {
-      events.push({ unload: body.model });
-      if (!stalled) setTimeout(() => loaded.delete(body.model), 130);
-      return json({ done_reason: "unload" });
-    }
-    assert.ok(loaded.size < 2 || loaded.has(body.model));
-    loaded.add(body.model);
-    events.push({ body, models: [...loaded] });
-    if (delayNewRunner && body.model === second) {
-      initializing = true;
-      markInitializing();
-      await streamGate;
-      initializing = false;
-    }
-    if (body.stream) {
-      res.write("one\n");
-      await streamGate;
-      res.end("two\n");
-    } else {
-      json({ response: "OK" });
-    }
-  }));
-  const gateway = await listen(t, createScheduler({ upstream: endpoint, autocomplete: small, unloadTimeout: 250, log() {} }));
-  const post = (path, body) => fetch(gateway + path, { method: "POST", body: JSON.stringify(body) });
-  return { loaded, events, post, releaseOld, newRunner };
+  const endpoint = await listen(
+    t,
+    createServer(async (req, res) => {
+      const json = (value) => res.end(JSON.stringify(value));
+      if (req.url === "/api/tags")
+        return json({
+          models: [small, first, second, embed].map((name) => ({
+            name,
+            digest: name,
+            size: 1024 ** 3,
+          })),
+        });
+      if (req.url === "/api/ps") {
+        if (initializing) res.statusCode = 503;
+        return json({ models: [...loaded].map((name) => ({ name })) });
+      }
+      const pieces = [];
+      for await (const chunk of req) pieces.push(chunk);
+      const body = JSON.parse(Buffer.concat(pieces).toString());
+      if (req.url === "/api/show")
+        return json({
+          capabilities: body.model === embed ? ["embedding"] : ["completion"],
+          model_info: { "general.parameter_count": body.model === small ? 7e9 : 27e9 },
+        });
+      if (req.url === "/api/generate" && body.keep_alive === 0 && !body.prompt) {
+        events.push({ unload: body.model });
+        if (!stalled) setTimeout(() => loaded.delete(body.model), 130);
+        return json({ done_reason: "unload" });
+      }
+      assert.ok(loaded.size < 2 || loaded.has(body.model));
+      loaded.add(body.model);
+      events.push({ body, models: [...loaded] });
+      if (delayNewRunner && body.model === second) {
+        initializing = true;
+        markInitializing();
+        await streamGate;
+        initializing = false;
+      }
+      if (body.stream) {
+        res.write("one\n");
+        await streamGate;
+        res.end("two\n");
+      } else {
+        json({ response: "OK" });
+      }
+    }),
+  );
+  const scheduler = createScheduler({
+    upstream: endpoint,
+    autocomplete: small,
+    unloadTimeout: 250,
+    memory: async () => ({ available: 120 * 1024 ** 3, pressure: "normal" }),
+    log() {},
+  });
+  const gateway = await listen(t, scheduler);
+  const post = (path, body) =>
+    fetch(gateway + path, { method: "POST", body: JSON.stringify(body) });
+  return { loaded, events, post, releaseOld, newRunner, control: scheduler.control };
 }
 
 test("a second large request waits for the first stream and for confirmed unload", async (t) => {
@@ -95,7 +125,10 @@ test("embedding uses the shared slot and yields it back before a queued chat", a
   const { events, post } = await setup(t);
   assert.equal((await post("/v1/embeddings", { model: embed, input: "memory query" })).status, 200);
   assert.equal((await post("/api/chat", { model: second, messages: [] })).status, 200);
-  assert.deepEqual(events.map(({ unload, body }) => unload ?? body.model), [first, embed, embed, second]);
+  assert.deepEqual(
+    events.map(({ unload, body }) => unload ?? body.model),
+    [first, embed, embed, second],
+  );
   assert.deepEqual(events.at(-1).models, [small, second]);
 });
 
@@ -114,4 +147,28 @@ test("warm autocomplete does not depend on /api/ps during another model's initia
   assert.equal((await result.json()).response, "OK");
   releaseOld();
   assert.equal((await chat).status, 200);
+});
+
+test("service handover refuses an active stream and stops new work until resumed", async (t) => {
+  const { post, releaseOld, control } = await setup(t);
+  const response = await post("/api/chat", { model: first, stream: true });
+  await assert.rejects(control["POST /drain"](), { status: 409 });
+  releaseOld();
+  await response.text();
+  await delay(5);
+  await control["POST /drain"]();
+  assert.equal((await post("/api/chat", { model: first })).status, 503);
+  await control["POST /resume"]();
+  assert.equal((await post("/api/chat", { model: first })).status, 200);
+});
+
+test("status shows active work and flags stale residency while Ollama loads", async (t) => {
+  const { post, newRunner, releaseOld, control } = await setup(t, { delayNewRunner: true });
+  const pending = post("/api/chat", { model: second, messages: [] });
+  await newRunner;
+  const status = await control["GET /status"]();
+  assert.equal(status.queue.active, second);
+  assert.equal(status.residencyFresh, false);
+  releaseOld();
+  assert.equal((await pending).status, 200);
 });
