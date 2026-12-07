@@ -72,6 +72,14 @@ async function waitHealth(p, managed) {
   }
   throw Error("Service health check failed on port " + p);
 }
+const vendorLogin = "com.ollama.ollama";
+function competingLogin(publicPort) {
+  if (test || publicPort!==11434) return false;
+  const info = spawnSync("/bin/launchctl",["print",domain+"/"+vendorLogin],{encoding:"utf8"});
+  if (info.status!==0 || !info.stdout.includes("parent bundle identifier = com.electron.ollama") ||
+      !info.stdout.includes("Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel")) return false;
+  return !launch("print-disabled",domain).includes('"'+vendorLogin+'" => disabled');
+}
 function formatJob(id, args, env) {
   const log = join(root, id + ".log");
   return (
@@ -80,7 +88,7 @@ function formatJob(id, args, env) {
         Label: id,
         ProgramArguments: args,
         EnvironmentVariables: env,
-        ...(env.RESIDENCY_PORT ? {Sockets:{Gateway:{SockFamily:"IPv4",SockType:"stream",SockNodeName:"127.0.0.1",SockServiceName:Number(env.RESIDENCY_PORT)}}}:{}),
+        ...(env.RESIDENCY_PORT && args[0] !== process.execPath ? {Sockets:{Gateway:{SockFamily:"IPv4",SockType:"stream",SockNodeName:"127.0.0.1",SockServiceName:Number(env.RESIDENCY_PORT)}}}:{}),
         RunAtLoad: true,
         KeepAlive: true,
         ThrottleInterval: 5,
@@ -112,6 +120,7 @@ async function restore(s) {
     run("/usr/bin/open", ["-gj", "-a", ollamaApp]);
     await waitHealth(s.port, false);
   }
+  if (s.vendorLoginHeld) launch("enable",domain+"/"+vendorLogin);
   if (existsSync(statePath)) unlinkSync(statePath);
 }
 async function install(p, b) {
@@ -201,13 +210,16 @@ async function install(p, b) {
     ]);
   entries.push([
     gateway,
-    [activator, process.execPath, join(runtime, "scheduler.mjs")],
+    // Preserve the normal Node bind during a live handover of a previously occupied port.
+    // Fresh installations can register the unused socket directly with launchd.
+    [...(previous === "none" ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
     { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b) },
   ]);
   const jobs = entries.map(([id, args, env]) => ({ id, xml: formatJob(id, args, env) }));
   const s = {
     previous,
     legacyHash,
+    vendorLoginHeld: competingLogin(p),
     backup,
     port: p,
     backendPort: b,
@@ -215,6 +227,7 @@ async function install(p, b) {
   };
   atomic(statePath, s);
   try {
+    if(s.vendorLoginHeld) launch("disable",domain+"/"+vendorLogin);
     if (previous === "legacy") {
       launch("bootout", domain + "/" + legacy + "gateway");
       unlinkSync(file(legacy + "gateway"));

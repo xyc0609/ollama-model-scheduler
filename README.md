@@ -9,9 +9,9 @@ A local model residency and memory scheduler for Ollama on Apple Silicon. OpenCo
 ## Install and use
 
 1. Install Ollama.app in Applications and Node.js 22 or later. The manager finds Node in Homebrew’s standard locations or its launch environment. The DMG contains the manager and the service scripts. Ollama, model weights and Node are external.
-2. Drag **Ollama Residency Scheduler.app** from the arm64 DMG to Applications. Open **Settings**, configure the proxy and backend ports, then select **Enable at login** while clients are idle. The default client endpoint is `http://127.0.0.1:11434`. If using Ollama.app’s own login item, turn that login item off while the manager owns the port.
+2. Drag **Ollama Residency Scheduler.app** from the arm64 DMG to Applications. Open **Settings**, configure the proxy and backend ports, then select **Enable at login** while clients are idle. The default client endpoint is `http://127.0.0.1:11434`. For the default port, the installer recognizes the official Ollama Squirrel background login job and suspends it during managed operation. If you separately configured an Ollama launcher, disable that launcher yourself to avoid a port conflict.
 3. Select the completion model in **Models**. The initial selection is `qwen2.5-coder:7b-base`. Other local models are discovered on demand. A group switch enables or disables one slot. All groups share the configured global limit.
-4. Close the window or quit the manager to leave the background service running. To uninstall, choose **Disable and restore previous service** before removing the app. Keep the installation backup until the original client connection has been verified. If you disabled a native login item yourself, restore that choice in Ollama.
+4. Close the window or quit the manager to leave the background service running. To uninstall, choose **Disable and restore previous service** before removing the app. Keep the installation backup until the original client connection has been verified. The installer re-enables the official background job if it suspended it. Restore any custom launcher you disabled yourself.
 
 The release candidate is ad-hoc signed for local testing. Developer ID signing and notarization are required for the intended public release. The platform tested so far is Apple Silicon macOS. The service is per user and starts at login.
 
