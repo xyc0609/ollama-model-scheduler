@@ -44,4 +44,4 @@ The script accepts `BENCH_NATIVE`, `BENCH_CANDIDATE`, `BENCH_REFERENCE`, `BENCH_
 
 ## Release gates
 
-The app uses local ad-hoc signing. No Developer ID Application identity was available during the signing check. Public notarization, publication, an external clean-Mac install and a remote GitHub Actions run are outstanding. Intel Mac, Linux and Windows are unqualified. Native Ollama updates and future OpenCode versions require repeat qualification. Power-cycle observations are recorded separately when the kernel and user login confirm them.
+The app uses local ad-hoc signing. No Developer ID Application identity was available during the signing check. Public notarization, publication, an external clean-Mac install and a remote GitHub Actions run are outstanding. Intel Mac, Linux and Windows are unqualified. Native Ollama updates and future OpenCode versions require repeat qualification. The kernel recorded a 29-second sleep/wake cycle on this host. After wake the candidate served a real completion through port 11434, and the CLI listed the protected model. A separate login probe records the reboot and original-service handover.
