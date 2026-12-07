@@ -36,3 +36,5 @@ Build products appear in `dist/`. The GUI can be launched directly from the buil
 ## License
 
 MIT, covering the files in this project. The reference proxy is used only for external benchmark comparison. The application uses Apple system frameworks, Node built-in modules and the separately installed Ollama service. No reference proxy, Node binary, Ollama binary or model weights are included in the DMG.
+
+[Open-source comparison and license review (Chinese)](docs/research.zh-CN.md)

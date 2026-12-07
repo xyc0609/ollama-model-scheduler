@@ -44,7 +44,7 @@ The script accepts `BENCH_NATIVE`, `BENCH_CANDIDATE`, `BENCH_REFERENCE`, `BENCH_
 
 ## Release gates
 
-The app uses local ad-hoc signing. No Developer ID Application identity was available during the signing check. Public notarization, publication, an external clean-Mac install and a remote GitHub Actions run are outstanding. Intel Mac, Linux and Windows are unqualified. Native Ollama updates and future OpenCode versions require repeat qualification. The kernel recorded a 29-second sleep/wake cycle on this host. After wake the candidate served a real completion through port 11434, and the CLI listed the protected model. A separate login probe records the reboot and original-service handover.
+The app uses local ad-hoc signing. No Developer ID Application identity was available during the signing check. Public notarization, publication, an external clean-Mac install and a remote GitHub Actions run are outstanding. Intel Mac, Linux and Windows are unqualified. Native Ollama updates and future OpenCode versions require repeat qualification. The kernel recorded a 29-second sleep/wake cycle on this host. After wake the candidate served a real completion through port 11434, and the CLI listed the protected model. The final physical login and handover results are recorded below.
 
 
 ## Login startup ordering
@@ -54,3 +54,11 @@ During the first physical reboot, the per-user manager started before Ollama fin
 The arm64 app in the DMG and a clean copy were verified with `codesign --verify --strict`. A File Provider-managed Desktop can add FinderInfo to a loose application bundle after build, affecting strict metadata validation at that location. The mounted DMG is the distribution copy.
 
 The second physical login exposed a separate event: the Ollama application's updater relaunched its own native listener while the managed backend restarted. Automatic recovery initially conflicted on port 11434. The original gateway was restored and checked. Fresh installations on unused ports now reserve their listening socket in launchd. An in-place migration uses a direct loopback listener and suspends the verified competing Ollama Squirrel login job. In a separate fresh-install launchd profile, 18 competing bind attempts failed while the gateway process restarted. After forcibly restarting that profile's real Ollama backend, the first embedding completed in 1.10 seconds with 1,024 dimensions. Reproduce this check using `python3 tests/launchd-recovery.py` with a built app and BGE-M3 installed.
+
+## Final physical login and rollback
+
+On 7 December 2026 at 01:01:50 UTC, the probe observed a new kernel boot session after FileVault unlock and graphical login. The gateway copied from the candidate DMG automatically served its first native generation request on port 11434, with the gateway response marker and 4 generated tokens. There was no probe retry. Both the API and the real Ollama CLI reported one resident, qwen2.5-coder:7b-base, with context 8,192 and 5,148,633,988 bytes reported by Ollama. The CLI reported 100% GPU.
+
+The probe removed the candidate and restored the original services. After handover the two original LaunchAgents were running, port 11434 belonged to the Node gateway and port 11435 to native Ollama. The original Squirrel job was enabled again. Ten files, including both original LaunchAgents, the daily scheduler, OpenCode, Ollama and Continue configuration files, matched their pre-upgrade SHA-256 checksums. The one-shot verification job was removed. This login test covered this Mac and the in-place migration path.
+
+Final disk image: `Ollama-Residency-Scheduler-0.1.0-rc.1-arm64.dmg` (SHA-256 `8c752daf5def5bafa2ceeee1450f7e0cc4d8e0686cf2e739a29919d319977b9c`). The same disk image was mounted read-only and its cleanly copied app passed strict local signature verification before this installation.
