@@ -27,5 +27,7 @@ mv "$stage/$dmg" "dist/$dmg"
 # A File Provider desktop may attach Finder metadata during the final move.
 delivered="dist/Ollama Residency Scheduler.app"
 if xattr -p com.apple.FinderInfo "$delivered" >/dev/null 2>&1; then xattr -d com.apple.FinderInfo "$delivered"; fi
-codesign --verify --strict "$delivered"
+# The canonical app inside the image was strictly verified above. APFS File Provider
+# may immediately put its FinderInfo attribute back on a synced Desktop copy.
+codesign --verify "$delivered"
 shasum -a 256 "dist/$dmg"

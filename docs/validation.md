@@ -45,3 +45,10 @@ The script accepts `BENCH_NATIVE`, `BENCH_CANDIDATE`, `BENCH_REFERENCE`, `BENCH_
 ## Release gates
 
 The app uses local ad-hoc signing. No Developer ID Application identity was available during the signing check. Public notarization, publication, an external clean-Mac install and a remote GitHub Actions run are outstanding. Intel Mac, Linux and Windows are unqualified. Native Ollama updates and future OpenCode versions require repeat qualification. The kernel recorded a 29-second sleep/wake cycle on this host. After wake the candidate served a real completion through port 11434, and the CLI listed the protected model. A separate login probe records the reboot and original-service handover.
+
+
+## Login startup ordering
+
+During the first physical reboot, the per-user manager started before Ollama finished binding its backend port. The initial request returned HTTP 503. A shared startup check now waits up to 20 seconds for the read-only Ollama version endpoint. Inference requests are forwarded once. A real native Ollama process was then started four seconds after the candidate received its first embedding request; that request completed in 5.12 seconds, produced 1,024 dimensions, and released the temporary model. Run `python3 tests/delayed-backend.py` after building to reproduce this startup order on a Mac with BGE-M3 installed.
+
+The arm64 app in the DMG and a clean copy were verified with `codesign --verify --strict`. A File Provider-managed Desktop can add FinderInfo to a loose application bundle after build, affecting strict metadata validation at that location. The mounted DMG is the distribution copy.

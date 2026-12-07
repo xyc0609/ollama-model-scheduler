@@ -37,6 +37,7 @@ async function setup(t, { stalled = false, delayNewRunner = false } = {}) {
     t,
     createServer(async (req, res) => {
       const json = (value) => res.end(JSON.stringify(value));
+      if (req.url === "/api/version") return json({version:"fixture"});
       if (req.url === "/api/tags")
         return json({
           models: [small, first, second, embed].map((name) => ({
@@ -171,4 +172,16 @@ test("status shows active work and flags stale residency while Ollama loads", as
   assert.equal(status.residencyFresh, false);
   releaseOld();
   assert.equal((await pending).status, 200);
+});
+
+test("concurrent first requests wait for the backend without replaying inference", async t => {
+  let probes = 0;
+  const backend = await listen(t,createServer((req,res) => {
+    if(req.url === "/api/version") {probes++; if(probes === 1){res.statusCode=503;res.end();return;}res.end('{"version":"ready"}');return;}
+    res.end('{"models":[]}');
+  }));
+  const gateway = await listen(t,createScheduler({upstream:backend,log(){}}));
+  const result = await Promise.all([fetch(gateway+"/api/tags"),fetch(gateway+"/api/ps")]);
+  for(const response of result){assert.equal(response.status,200);assert.deepEqual(await response.json(),{models:[]});}
+  assert.equal(probes,2);
 });

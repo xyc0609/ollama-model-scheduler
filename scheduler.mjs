@@ -106,6 +106,41 @@ function prepareHeaders(headers, { decoded = false, json = false } = {}) {
   return result;
 }
 
+// Probe only the read-only version endpoint. Never replay an inference request.
+function startupGate(upstream) {
+  let ready = false;
+  let pending;
+  async function probe() {
+    const until = Date.now() + 20000;
+    let wait = 150;
+    while (Date.now() < until) {
+      try {
+        const response = await fetch(upstream + "/api/version", {
+          signal: AbortSignal.timeout(1000), redirect: "error",
+        });
+        if (response.ok && typeof (await response.json()).version === "string") {
+          ready = true;
+          return;
+        }
+        await response.body?.cancel();
+      } catch { /* launchd starts independent processes in either order */ }
+      await delay(wait);
+      wait = Math.min(wait * 2, 1000);
+    }
+    throw new RequestError(503, "Ollama did not become ready within 20 seconds");
+  }
+  return {
+    async wait(signal) {
+      if (!ready) {
+        pending ??= probe().finally(() => { pending = undefined; });
+        await pending;
+      }
+      signal.throwIfAborted();
+    },
+    reset() { ready = false; },
+  };
+}
+
 export function createScheduler({
   upstream,
   autocomplete = defaults().autocomplete,
@@ -115,6 +150,7 @@ export function createScheduler({
   store = { get: () => ({ ...defaults(), autocomplete }) },
   memory = macMemory,
 }) {
+  const startup = startupGate(upstream);
   const lane = modelQueue(),
     completionLane = modelQueue(),
     history = journal?.previous() ?? [],
@@ -258,6 +294,9 @@ export function createScheduler({
       const url = new URL(req.url, upstream);
       const route = url.pathname.replace(/\/$/u, "") || "/";
       const target = route + url.search;
+      if (activeRequests > 64) throw new RequestError(429, "Too many pending requests");
+      await startup.wait(signal);
+      if (draining) throw new RequestError(503, "Scheduler is preparing to stop");
       if (
         ["GET", "HEAD", "OPTIONS"].includes(req.method) ||
         management.has(route) ||
@@ -461,6 +500,8 @@ export function createScheduler({
         status: res.statusCode,
       });
     } catch (error) {
+      if (["ECONNREFUSED","ECONNRESET","UND_ERR_SOCKET"].includes(error.cause?.code))
+        startup.reset();
       event("error", {
         status: error.status ?? 503,
         reason: error.status
