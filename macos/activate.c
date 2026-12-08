@@ -25,6 +25,10 @@ int main(int argc, char **argv) {
     if (getsockname(fd, (struct sockaddr *)&addr, &len) < 0 ||
         addr.sin_family != AF_INET || ntohl(addr.sin_addr.s_addr) != INADDR_LOOPBACK)
         return 1;
+    // Allow the previous direct listener to reclaim the port after a graceful
+    // handover, even when a completed local request is still in TCP TIME_WAIT.
+    int reuse = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) return 1;
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0) return 1;
     char value[32];

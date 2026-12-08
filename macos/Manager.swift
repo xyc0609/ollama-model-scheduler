@@ -1,33 +1,57 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 struct Host: Decodable {
   var total, available: Double
   var pressure: String
 }
+extension Host {
+  static func localReading() -> Host? {
+    var vm = vm_statistics64()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &vm) {
+      $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+      }
+    }
+    var level: Int32 = 0
+    var length = MemoryLayout<Int32>.size
+    guard result == KERN_SUCCESS, sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &length, nil, 0) == 0,
+          let pressure = [1:"normal", 2:"warning", 4:"critical"][Int(level)] else { return nil }
+    return Host(total: Double(ProcessInfo.processInfo.physicalMemory),
+                available: (Double(vm.free_count) + Double(vm.inactive_count)) * Double(vm_kernel_page_size),
+                pressure: pressure)
+  }
+}
 struct Resident: Decodable, Identifiable {
   var name: String
   var size: Double
+  var context_length: Int?
   var id: String { name }
 }
 struct QueueState: Decodable {
   var active: String?
   var waiting: Int
+  var pending: [String]?
 }
 struct Rule: Codable {
   var group: String?
   var pinned: Bool?
+  var displayName, purpose: String?
   var priority: Int?
 }
 struct Settings: Codable {
-  var maxResident = 2, reserveGiB = 8, idleSeconds = 300, queueTimeoutSeconds = 180
-  var autocomplete = "qwen2.5-coder:7b-base"
+  var maxResident = 2, reserveGiB = 8, idleSeconds = 900, queueTimeoutSeconds = 180
+  var workMode: String? = "balanced"
+  var autocomplete = ""
   var groups = ["llm": 1, "autocomplete": 1, "embedding": 1]
   var models = [String: Rule]()
 }
-struct Activity: Decodable, Identifiable {
+struct Activity: Codable, Identifiable {
   var at, event: String
-  var model, reason, group: String?
+  var model, reason, group, requestId: String?
+  var status: Int?
   var models: [String]?
   var elapsedMs, waitMs: Int?
   var available: Double?
@@ -40,11 +64,18 @@ struct Status: Decodable {
   var queue, autocompleteQueue: QueueState
   var activity: [Activity]
   var settings: Settings
+  var activeRequests: Int?
+  var phases: [String:String]?
+  var startupProblem: String?
 }
 struct Model: Decodable, Identifiable {
   var name, group: String
   var pinned: Bool
   var priority: Int
+  var displayName, purpose, parameterSize, quantization: String?
+  var aliases: [String]?
+  var contextLength: Int?
+  var parameters: Double?
   var capabilities: [String]
   var bytes: Double
   var id: String { name }
@@ -90,7 +121,7 @@ enum Tool {
     }
     return try await run("/usr/bin/curl", args)
   }
-  static func service(_ args: [String]) async throws {
+  @discardableResult static func service(_ args: [String]) async throws -> Data {
     let paths =
       ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
       + (env["PATH"] ?? "").components(separatedBy: ":").filter { $0.hasPrefix("/") }.map {
@@ -106,37 +137,88 @@ enum Tool {
             "Node.js 22+ / Ollama.app required · 需要 Node.js 22+ 与 Ollama.app"
         ])
     }
-    _ = try await run(node, [script.path] + args)
+    return try await run(node, [script.path] + args)
   }
 }
 func localized(_ code: String, _ en: Bool) -> String {
   let names = [
-    "normal": ["正常", "Normal"], "warning": ["偏高", "Elevated"], "critical": ["严重", "Critical"],
-    "llm": ["大语言模型", "LLM"], "autocomplete": ["代码补全", "Autocomplete"],
-    "embedding": ["向量嵌入", "Embedding"],
-    "admitted": ["已通过内存检查", "Memory check passed"], "dispatch": ["已派发请求", "Request dispatched"],
-    "switch-ready": ["模型已就绪", "Model ready"], "finished": ["请求完成", "Request completed"],
-    "unloaded": ["已确认卸载", "Unload confirmed"], "error": ["请求异常", "Request error"],
+    "normal": ["正常", "Normal"], "warning": ["偏高", "Elevated"], "critical": ["高", "High"],
+    "eco": ["节能模式", "Eco"], "balanced": ["平衡模式", "Balanced"], "performance": ["性能模式", "Performance"],
+    "login": ["登录电脑时自动启动", "Start at login"], "demand": ["使用 AI 软件时自动启动", "Start on demand"],
+    "manual": ["由我手动启动", "Start manually"], "llm": ["通用 AI 助手", "AI assistant"],
+    "embedding": ["向量检索", "Vector search"], "autocomplete": ["代码自动补全", "Code completion"],
+    "admitted": ["已通过内存检查", "Memory check passed"], "dispatch": ["开始处理任务", "Task started"],
+    "loading": ["正在加载", "Loading"], "switch-ready": ["已就绪", "Ready"], "finished": ["任务完成", "Task completed"],
+    "unloaded": ["已释放内存", "Memory released"], "releasing": ["正在释放", "Releasing"],
+    "waiting": ["等待执行", "Waiting"], "error": ["异常", "Issue"], "ready": ["已就绪", "Ready"],
+    "active": ["正在使用", "In use"], "cold": ["未加载", "Unloaded"], "unknown": ["等待确认", "Awaiting status"]
   ]
   return names[code]?[en ? 1 : 0] ?? code
 }
 func gib(_ bytes: Double) -> String { String(format: "%.1f GiB", bytes / 1_073_741_824) }
-
+extension String { var nonempty: String? { isEmpty ? nil : self } }
+struct Startup: Codable, Equatable {
+  var mode = "manual"
+  var apps = [String]()
+}
+struct Installation: Decodable { var startup: Startup?; var version: Int? }
+func saved<T: Decodable>(_ name: String, _ type: T.Type) -> T? {
+  guard let data = try? Data(contentsOf: Tool.root.appendingPathComponent(name)) else { return nil }
+  return try? JSONDecoder().decode(T.self, from: data)
+}
+func helpFor(_ message: String, _ en: Bool) -> String {
+  let text = message.lowercased()
+  if text.contains("active") || text.contains("drain") || text.contains("open connections") {
+    return en ? "A task or connection is still active. Wait for it to finish and try again." : "仍有任务或连接正在使用服务，请等它结束后重试。"
+  }
+  if text.contains("memory") { return en ? "Memory is tight. Close unused apps or choose a smaller model." : "可用内存不足。请关闭闲置应用或选择较小的模型。" }
+  if text.contains("port") || text.contains("launchagent") { return en ? "The service could not take its port. Check the ports and existing services in Advanced." : "服务未能接管端口。请在高级设置中检查端口及已有服务。" }
+  if text.contains("completion") || text.contains("autocomplete") { return en ? "Choose an installed model that supports code completion." : "请在模型页选择已安装且支持代码补全的模型。" }
+  if text.contains("node") || text.contains("ollama.app") { return en ? "Install Ollama in Applications and Node.js 22 or later, then retry." : "请将 Ollama 安装到“应用程序”，并安装 Node.js 22 或以上版本后重试。" }
+  if text.contains("disabled") || text.contains("limit") { return en ? "Check the enabled model groups and residency limit in Advanced." : "请在高级设置中检查模型分类和驻留数量限制。" }
+  return en ? "Could not complete the operation. Check that Ollama is available, then retry. Details are in Advanced." : "操作未完成。请检查 Ollama 是否可用后重试，可在高级设置查看详情。"
+}
 @MainActor final class Manager: ObservableObject {
   @Published var status: Status?
   @Published var models = [Model]()
   @Published var error = ""
   @Published var working = false
   @Published var installed = false
+  @Published var config = Settings()
+  @Published var startup = Startup()
+  @Published var offlineEvents = [Activity]()
+  @Published var feedback = ""
+  @Published var starting = false
+  @Published var localMemory: Host?
+  @Published var legacyService = false
+  private var lastIssue = ""
   private var reading = false
+  func notifyIssue(_ issue: String) {
+    defer { lastIssue = issue }
+    guard !issue.isEmpty, issue != lastIssue, UserDefaults.standard.bool(forKey: "notifications") else { return }
+    let content = UNMutableNotificationContent()
+    content.title = "Ollama Residency Scheduler"
+    content.body = issue
+    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "service-issue", content: content, trigger: nil))
+  }
   func refresh(models include: Bool = false) async {
     guard !reading else { return }
     reading = true
     defer { reading = false }
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
+    let installation = saved("installation.json", Installation.self)
+    legacyService = installed && installation?.version != 2
+    startup = installation?.startup
+      ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())
+    if let local = saved("settings.json", Settings.self) { config = local }
+    let en = UserDefaults.standard.object(forKey: "English") as? Bool ?? !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")
     do {
       status = try await JSONDecoder().decode(Status.self, from: Tool.request("/status"))
+      if let current = status?.settings { config = current }
+      if status?.startupProblem != nil {
+        notifyIssue(en ? "Check the selected completion model and available memory in Settings." : "请在设置中检查常驻补全模型和可用内存。")
+      } else { notifyIssue("") }
       if include || models.isEmpty {
         if let updated = try? await JSONDecoder().decode(
           [Model].self, from: Tool.request("/models"))
@@ -146,7 +228,17 @@ func gib(_ bytes: Double) -> String { String(format: "%.1f GiB", bytes / 1_073_7
       }
     } catch {
       status = nil
-      if installed { self.error = error.localizedDescription }
+      localMemory = Host.localReading()
+      if let journal = try? String(contentsOf: Tool.root.appendingPathComponent("activity.jsonl"), encoding: .utf8) {
+        offlineEvents = journal.split(separator: "\n").suffix(120).compactMap {
+          try? JSONDecoder().decode(Activity.self, from: Data($0.utf8))
+        }
+      }
+      if installed && startup.mode == "login" {
+        self.error = error.localizedDescription
+        notifyIssue(en ? "AI service is unavailable. Open the manager to check its status." : "AI 服务暂不可用，请打开管理器检查状态。")
+      }
+
     }
   }
   func act(_ work: @escaping () async throws -> Void) {
@@ -154,13 +246,42 @@ func gib(_ bytes: Double) -> String { String(format: "%.1f GiB", bytes / 1_073_7
     working = true
     error = ""
     Task {
-      do { try await work() } catch { self.error = error.localizedDescription }
+      feedback = ""
+      do { try await work(); feedback = "ok" } catch { self.error = error.localizedDescription }
+      starting = false
       working = false
       await refresh(models: true)
     }
   }
   func save(_ settings: Settings) {
-    act { _ = try await Tool.request("/settings", body: JSONEncoder().encode(settings)) }
+    act {
+      let data = try JSONEncoder().encode(settings)
+      if self.status != nil { _ = try await Tool.request("/settings", body: data) }
+      else { _ = try await Tool.service(["settings", String(decoding: data, as: UTF8.self)]) }
+    }
+  }
+  func setStartup(_ value: Startup) {
+    act {
+      let ids = try JSONEncoder().encode(value.apps)
+      _ = try await Tool.service(["configure", value.mode, String(decoding: ids, as: UTF8.self)])
+    }
+  }
+  func start(port: String, backend: String) {
+    starting = true
+    act {
+      let ids = try JSONEncoder().encode(self.startup.apps)
+      _ = try await Tool.service(self.installed ? ["start"] : ["install", port, backend, self.startup.mode, String(decoding: ids, as: UTF8.self)])
+    }
+  }
+  func modelState(_ name: String) -> String {
+    guard let s = status else { return "unknown" }
+    if let phase = s.phases?[name.lowercased()] { return phase }
+    if [s.queue.active, s.autocompleteQueue.active].contains(name) { return "active" }
+    if ((s.queue.pending ?? []) + (s.autocompleteQueue.pending ?? [])).contains(name) { return "waiting" }
+    if s.residencyFresh == false { return "unknown" }
+    if s.residents.contains(where: { $0.name == name }) { return "ready" }
+    if s.activity.last(where: { $0.model == name })?.event == "error" { return "error" }
+    return "cold"
   }
   func change(_ model: Model, _ action: String) {
     act {
@@ -182,10 +303,10 @@ enum Page: String, CaseIterable, Identifiable {
   }
   func title(_ en: Bool) -> String {
     switch self {
-    case .dashboard: en ? "Dashboard" : "概览"
+    case .dashboard: en ? "Home" : "首页"
     case .models: en ? "Models" : "模型"
     case .settings: en ? "Settings" : "设置"
-    case .activity: en ? "Activity" : "活动"
+    case .activity: en ? "Activity" : "运行记录"
     }
   }
 }
@@ -193,16 +314,16 @@ struct Console: View {
   @EnvironmentObject var app: Manager
   @AppStorage("English") var en = !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")
   @AppStorage("appearance") var appearance = 0
-  @State var page: Page? = .dashboard
+  @AppStorage("selectedPage") var page: Page = .dashboard
   @Environment(\.scenePhase) var phase
   var body: some View {
     NavigationSplitView {
-      List(Page.allCases, selection: $page) { p in Label(p.title(en), systemImage: p.icon).tag(p) }
+      List(Page.allCases, selection: Binding<Page?>(get: { page }, set: { if let p = $0 { page = p } })) { p in Label(p.title(en), systemImage: p.icon).tag(p) }
         .navigationSplitViewColumnWidth(min: 145, ideal: 165)
     } detail: {
       VStack(alignment: .leading, spacing: 16) {
         HStack {
-          Text((page ?? .dashboard).title(en)).font(.largeTitle.bold())
+          Text(page.title(en)).font(.largeTitle.bold())
           Spacer()
           if app.working { ProgressView().controlSize(.small) }
           Button {
@@ -212,9 +333,14 @@ struct Console: View {
           }
           .help(en ? "Refresh" : "刷新")
         }
+        if app.legacyService {
+          Button(en ? "Update the installed background service to 2.0" : "将已安装的后台服务更新到 2.0") {
+            app.act { _ = try await Tool.service(["upgrade"]) }
+          }
+        }
         if !app.error.isEmpty {
           HStack {
-            Text(app.error).font(.caption).textSelection(.enabled)
+            Text(helpFor(app.error, en)).font(.caption).textSelection(.enabled)
             Spacer()
             Button {
               app.error = ""
@@ -223,7 +349,10 @@ struct Console: View {
             }
           }
         }
-        switch page ?? .dashboard {
+        if app.error.isEmpty && !app.feedback.isEmpty {
+          Text(en ? "Changes applied" : "操作已完成").font(.caption).foregroundStyle(.secondary)
+        }
+        switch page {
         case .dashboard: Dashboard(en: en)
         case .models: Models(en: en)
         case .settings: Preferences(en: en)
@@ -231,7 +360,8 @@ struct Console: View {
         }
         Spacer(minLength: 0)
       }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }.frame(minWidth: 720, minHeight: 465)
+    }.frame(minWidth: 640, minHeight: 450)
+      .environment(\.locale, Locale(identifier: en ? "en" : "zh_CN"))
       .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
       .task(id: phase) {
         guard phase == .active else { return }
@@ -243,245 +373,21 @@ struct Console: View {
       }
   }
 }
-struct Dashboard: View {
-  @EnvironmentObject var app: Manager
-  var en: Bool
-  var body: some View {
-    Label(
-      app.status != nil
-        ? (en ? "Scheduler running" : "调度器运行中") : (en ? "Service offline" : "服务未运行"),
-      systemImage: "circle.fill"
-    )
-    .foregroundStyle(app.status != nil ? Color.green : Color.secondary)
-    if let st = app.status {
-      GroupBox {
-        VStack(alignment: .leading, spacing: 10) {
-          HStack {
-            Text(en ? "Available memory" : "可用内存")
-            Spacer()
-            Text(gib(st.memory.available)).font(.title2.monospacedDigit())
-          }
-          ProgressView(value: max(0, min(1, 1 - st.memory.available / st.memory.total)))
-          HStack {
-            Text((en ? "Total " : "总计 ") + gib(st.memory.total))
-            Spacer()
-            Text((en ? "Pressure · " : "内存压力 · ") + localized(st.memory.pressure, en))
-          }.font(.caption)
-        }.padding(6)
-      }
-      Text(en ? "Resident models" : "已驻留模型").font(.headline)
-      if st.residencyFresh == false {
-        Text(
-          en
-            ? "Ollama is busy or unavailable. Showing the last residency reading."
-            : "Ollama 忙碌或暂不可用，显示上次驻留记录。"
-        ).font(.caption).foregroundStyle(.secondary)
-      }
-      ForEach(st.residents) { r in
-        HStack {
-          Image(systemName: "cpu")
-          VStack(alignment: .leading) {
-            Text(r.name)
-            Text(localized(app.models.first { $0.name == r.name }?.group ?? "—", en)).font(.caption)
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-          Text(gib(r.size)).monospacedDigit()
-        }.padding(.vertical, 3)
-        Divider()
-      }
-      Text(
-        (en ? "In flight · " : "正在推理 · ")
-          + ([st.queue.active, st.autocompleteQueue.active].compactMap { $0 }.joined(
-            separator: ", "
-          ).nonempty ?? "—"))
-      Text(
-        (en ? "Waiting · " : "等待请求 · ") + String(st.queue.waiting + st.autocompleteQueue.waiting)
-      ).foregroundStyle(.secondary)
-    } else {
-      Text(en ? "Open Settings to start the background service." : "可在设置中启动后台服务。").foregroundStyle(
-        .secondary)
-    }
-  }
-}
-extension String { var nonempty: String? { isEmpty ? nil : self } }
-struct Models: View {
-  @EnvironmentObject var app: Manager
-  var en: Bool
-  @State var editing: Model?
-  var body: some View {
-    List(app.models) { m in
-      HStack {
-        VStack(alignment: .leading) {
-          Text(m.name)
-          Text(
-            localized(m.group, en) + "  ·  " + gib(m.bytes) + "  ·  "
-              + m.capabilities.joined(separator: ", ")
-          ).font(.caption).foregroundStyle(.secondary)
-        }
-        Spacer()
-        if m.pinned { Image(systemName: "pin.fill") }
-        let warm = app.status?.residents.contains { $0.name == m.name } ?? false
-        Button(warm ? (en ? "Unload" : "卸载") : (en ? "Load" : "加载")) {
-          app.change(m, warm ? "unload" : "load")
-        }.disabled(app.working || app.status == nil)
-        Button {
-          editing = m
-        } label: {
-          Image(systemName: "slider.horizontal.3")
-        }
-      }.padding(.vertical, 4)
-    }.listStyle(.inset)
-      .sheet(item: $editing) { m in
-        if let s = app.status?.settings { ModelEditor(model: m, settings: s, en: en) }
-      }
-  }
-}
-struct ModelEditor: View {
-  @EnvironmentObject var app: Manager
-  @Environment(\.dismiss) var dismiss
-  var model: Model
-  @State var settings: Settings
-  var en: Bool
-  var body: some View {
-    let id = model.name.lowercased()
-    let rule = Binding<Rule>(
-      get: { settings.models[id] ?? Rule() }, set: { settings.models[id] = $0 })
-    Form {
-      Text(model.name).font(.headline)
-      Picker(
-        en ? "Group" : "分组",
-        selection: Binding(
-          get: { rule.wrappedValue.group ?? "" }, set: { rule.wrappedValue.group = $0.nonempty })
-      ) {
-        Text(en ? "Automatic" : "自动").tag("")
-        ForEach(settings.groups.keys.sorted(), id: \.self) { Text(localized($0, en)).tag($0) }
-      }
-      Toggle(
-        en ? "Pin when loaded" : "加载后常驻",
-        isOn: Binding(
-          get: { rule.wrappedValue.pinned ?? false }, set: { rule.wrappedValue.pinned = $0 }))
-      Stepper(
-        (en ? "Priority · " : "优先级 · ") + String(rule.wrappedValue.priority ?? 4),
-        value: Binding(
-          get: { rule.wrappedValue.priority ?? 4 }, set: { rule.wrappedValue.priority = $0 }),
-        in: 0...9)
-      if model.capabilities.contains("completion") && model.bytes <= 12 * 1_073_741_824 {
-        Button(en ? "Use for protected autocomplete" : "设为受保护的补全模型") {
-          settings.autocomplete = model.name
-        }
-      }
-      HStack {
-        Button(en ? "Cancel" : "取消") { dismiss() }
-        Spacer()
-        Button(en ? "Save" : "保存") {
-          app.save(settings)
-          dismiss()
-        }.keyboardShortcut(.defaultAction)
-      }
-    }.padding(24).frame(width: 400)
-  }
-}
-struct Preferences: View {
-  @EnvironmentObject var app: Manager
-  var en: Bool
-  @AppStorage("English") var english = !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")
-  @AppStorage("appearance") var appearance = 0
-  @AppStorage("proxyPort") var port = "11434"
-  @AppStorage("backendPort") var backend = "11435"
-  @State var config = Settings()
-  @State var newGroup = ""
-  var body: some View {
-    Form {
-      Section(en ? "Interface" : "界面") {
-        Picker(en ? "Language" : "语言", selection: $english) {
-          Text("中文").tag(false)
-          Text("English").tag(true)
-        }
-        Picker(en ? "Appearance" : "外观", selection: $appearance) {
-          Text(en ? "System" : "跟随系统").tag(0)
-          Text(en ? "Light" : "浅色").tag(1)
-          Text(en ? "Dark" : "深色").tag(2)
-        }
-      }
-      Section(en ? "Background service" : "后台服务") {
-        TextField(en ? "Proxy port" : "代理端口", text: $port).disabled(app.installed)
-        TextField(en ? "Backend port" : "后端端口", text: $backend).disabled(app.installed)
-        Button(
-          app.installed
-            ? (en ? "Disable and restore previous service" : "停用并恢复原服务")
-            : (en ? "Enable at login" : "启用并随登录启动")
-        ) {
-          let args = app.installed ? ["disable"] : ["install", port, backend]
-          app.act { try await Tool.service(args) }
-        }.disabled(app.working)
-      }
-      if app.status != nil {
-        Section(en ? "Residency" : "驻留规则") {
-          Stepper(
-            (en ? "Maximum residents · " : "最多驻留 · ") + String(config.maxResident),
-            value: $config.maxResident, in: 1...2)
-          TextField(
-            en ? "Minimum available GiB" : "最低可用 GiB", value: $config.reserveGiB, format: .number)
-          TextField(en ? "Idle seconds" : "空闲卸载秒数", value: $config.idleSeconds, format: .number)
-          TextField(
-            en ? "Queue timeout (s)" : "排队超时（秒）", value: $config.queueTimeoutSeconds,
-            format: .number)
-          ForEach(config.groups.keys.sorted(), id: \.self) { k in
-            Toggle(
-              localized(k, en),
-              isOn: Binding(get: { config.groups[k] == 1 }, set: { config.groups[k] = $0 ? 1 : 0 }))
-          }
-          HStack {
-            TextField(en ? "Custom group" : "自定义分组", text: $newGroup)
-            Button(en ? "Add" : "添加") {
-              config.groups[newGroup] = 1
-              newGroup = ""
-            }.disabled(newGroup.trimmingCharacters(in: .whitespaces).isEmpty)
-          }
-          HStack {
-            Button(en ? "Restore defaults" : "恢复默认") { config = Settings() }
-            Spacer()
-            Button(en ? "Save rules" : "保存规则") { app.save(config) }
-          }
-        }
-      }
-    }.formStyle(.grouped).onAppear { config = app.status?.settings ?? Settings() }.onChange(
-      of: app.status != nil
-    ) { if let s = app.status?.settings { config = s } }
-  }
-}
-struct Events: View {
-  @EnvironmentObject var app: Manager
-  var en: Bool
-  var body: some View {
-    List(Array((app.status?.activity ?? []).reversed().enumerated()), id: \.offset) { _, a in
-      HStack(alignment: .top) {
-        VStack(alignment: .leading) {
-          Text(localized(a.event, en)).font(.headline)
-          Text(a.model ?? a.reason ?? a.models?.joined(separator: ", ") ?? "").textSelection(
-            .enabled)
-        }
-        Spacer()
-        VStack(alignment: .trailing) {
-          Text(a.at).font(.caption)
-          if let ms = a.elapsedMs ?? a.waitMs { Text("\(ms) ms").monospacedDigit() }
-          if let available = a.available { Text(gib(available)) }
-        }
-      }
-    }
-    Button(en ? "Clear activity log" : "清除活动日志") {
-      app.act { _ = try await Tool.request("/clear", body: Data("{}".utf8)) }
-    }.disabled(app.status == nil)
-  }
-}
 @main struct ResidencyApp: App {
   @StateObject var app = Manager()
   @AppStorage("English") var en = !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")
   @Environment(\.openWindow) var openWindow
   var body: some Scene {
     Window("Ollama Residency Scheduler", id: "manager") { Console().environmentObject(app) }
-      .defaultSize(width: 850, height: 540)
+      .defaultSize(width: 900, height: 640)
+      .commands {
+        CommandMenu(en ? "Navigate" : "前往") {
+          ForEach(Array(Page.allCases.enumerated()), id: \.offset) { index, page in
+            Button(page.title(en)) { UserDefaults.standard.set(page.rawValue, forKey: "selectedPage") }
+              .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+          }
+        }
+      }
     MenuBarExtra("Ollama Residency Scheduler", systemImage: "cpu") {
       VStack(alignment: .leading, spacing: 9) {
         Text(
@@ -497,18 +403,6 @@ struct Events: View {
           NSApp.activate(ignoringOtherApps: true)
           openWindow(id: "manager")
         }
-        Button(app.installed ? (en ? "Disable service" : "停用服务") : (en ? "Enable service" : "启用服务"))
-        {
-          let d = UserDefaults.standard
-          let args =
-            app.installed
-            ? ["disable"]
-            : [
-              "install", d.string(forKey: "proxyPort") ?? "11434",
-              d.string(forKey: "backendPort") ?? "11435",
-            ]
-          app.act { try await Tool.service(args) }
-        }.disabled(app.working)
         Button(en ? "Quit manager" : "退出管理器") { NSApp.terminate(nil) }
       }.padding().task { await app.refresh() }
     }.menuBarExtraStyle(.window)

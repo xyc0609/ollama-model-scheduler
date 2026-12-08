@@ -15,26 +15,28 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { connect } from "node:net";
-import { defaults, validate, PolicyError } from "./policy.mjs";
+import { defaults, validate, migrateSettings, PolicyError } from "./policy.mjs";
 
-export function settingsStore(dir, autocomplete) {
+export function settingsStore(dir, autocomplete = defaults().autocomplete) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, "settings.json");
   let config = existsSync(path)
-    ? validate(JSON.parse(readFileSync(path, "utf8")))
+    ? migrateSettings(JSON.parse(readFileSync(path, "utf8")))
     : validate({ ...defaults(), autocomplete });
-  return {
+  const store = {
     get: () => config,
     save(value) {
       validate(value);
       if (existsSync(path))
-        copyFileSync(path, path + "." + Date.now() + ".bak", constants.COPYFILE_EXCL);
+        copyFileSync(path, path + "." + process.hrtime.bigint() + ".bak", constants.COPYFILE_EXCL);
       const tmp = path + "." + process.pid + ".tmp";
       writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
       renameSync(tmp, path);
       config = value;
     },
   };
+  if (existsSync(path) && !JSON.parse(readFileSync(path, "utf8")).workMode) store.save(config);
+  return store;
 }
 
 export async function controlServer(socket, api) {

@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -8,7 +11,7 @@ import { performance } from "node:perf_hooks";
 import {
   defaults,
   key as modelKey,
-  classify,
+  classify, validate,
   admit,
   macMemory,
   PolicyError as RequestError,
@@ -149,6 +152,10 @@ export function createScheduler({
   journal,
   store = { get: () => ({ ...defaults(), autocomplete }) },
   memory = macMemory,
+  demandState,
+  onIdle,
+  idleDebounce = 60_000,
+  maintenanceInterval = 30_000,
 }) {
   const startup = startupGate(upstream);
   const lane = modelQueue(),
@@ -163,6 +170,12 @@ export function createScheduler({
     outstandingBytes = 0,
     activeRequests = 0,
     draining = false;
+  const owned = new Set();
+  const phases = new Map();
+  let lastUse = Date.now(), lastSharedUse = 0, lastPinCheck = 0, maintenance = false;
+  let startupProblem = null, initializing = false, changingSettings = false;
+  let idleRelease, configurationBarrier;
+  const localModelToken = randomUUID();
   const event = (type, fields = {}) => {
     const row = { at: new Date().toISOString(), event: type, ...fields };
     history.push(row);
@@ -214,14 +227,18 @@ export function createScheduler({
     if (!Array.isArray(models)) throw new RequestError(503, "Invalid installed model inventory");
     return models;
   }
-  async function describe(tag, signal) {
+  async function metadataFor(tag, signal) {
     const id = modelKey(tag.name);
     let cached = metadata.get(id);
     if (!cached || cached.digest !== tag.digest) {
       const show = await native("/api/show", signal, { model: tag.name });
       cached = {
         digest: tag.digest,
-        show: { capabilities: show.capabilities, model_info: show.model_info },
+        show: {
+          capabilities: show.capabilities, model_info: show.model_info,
+          weight: /^FROM [^\n]*?(sha256[-:][a-f0-9]{64})\s*$/im.exec(show.modelfile ?? "")?.[1],
+          parent: show.details?.parent_model,
+        },
       };
       // Keep only scalar metadata; tokenizer arrays can be large.
       cached.show.model_info = Object.fromEntries(
@@ -231,7 +248,10 @@ export function createScheduler({
       );
       metadata.set(id, cached);
     }
-    return classify(tag, cached.show, store.get());
+    return cached;
+  }
+  async function describe(tag, signal) {
+    return classify(tag, (await metadataFor(tag, signal)).show, store.get());
   }
   let lastResidents = [];
   async function snapshot(signal, timeout) {
@@ -244,9 +264,14 @@ export function createScheduler({
   }
   const residents = async (signal) => (await snapshot(signal)).map((m) => m.name ?? m.model);
 
-  async function unload(names, signal) {
+  async function unload(names, signal, requestId) {
     const targets = new Map(names.map((name) => [modelKey(name), name]));
     if (!targets.size) return;
+    for (const model of targets.values()) {
+      phases.set(modelKey(model), "releasing");
+      event("releasing", { model, requestId });
+    }
+    try {
     for (const model of targets.values()) {
       await native("/api/generate", signal, { model, keep_alive: 0, stream: false });
     }
@@ -257,7 +282,11 @@ export function createScheduler({
       await delay(150, undefined, { signal });
       remaining = await residents(signal);
     }
-    event("unloaded", { models: [...targets.values()], remaining });
+    for (const id of targets.keys()) owned.delete(id);
+    event("unloaded", { models: [...targets.values()], remaining, requestId });
+    } finally {
+      for (const id of targets.keys()) phases.delete(id);
+    }
   }
 
   async function relay(req, res, target, signal, body, ready) {
@@ -288,8 +317,9 @@ export function createScheduler({
   const server = createServer(async (req, res) => {
     res.setHeader("X-Ollama-Residency", "1");
     const cancel = new AbortController();
-    const deadline = AbortSignal.timeout(30 * 60_000);
-    const signal = AbortSignal.any([cancel.signal, deadline]);
+    const signal = cancel.signal;
+    const requestId = randomUUID();
+    let requestModel;
     activeRequests++;
     let charged = 0,
       counted = false;
@@ -297,6 +327,11 @@ export function createScheduler({
       if (!res.writableFinished) cancel.abort();
     });
     try {
+      const localOperation = req.headers["x-residency-local"] === localModelToken;
+      if (configurationBarrier && !localOperation)
+        await configurationBarrier;
+      delete req.headers["x-residency-local"];
+      if (idleRelease) await idleRelease;
       if (draining) throw new RequestError(503, "Scheduler is preparing to stop");
       if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/iu.test(req.headers.host ?? "")) {
         throw new RequestError(403, "Ollama is available only through a local Host");
@@ -336,13 +371,28 @@ export function createScheduler({
       });
       if (typeof body?.model !== "string" || !body.model.trim())
         throw new RequestError(400, "Ollama model is required");
-      const requested = modelKey(body.model),
-        stop = isUnload(route, body),
-        cfg = store.get();
-      const priority = cfg.models[requested]?.priority ?? 4,
+      requestModel = modelKey(body.model);
+      let requested = requestModel;
+      const stop = isUnload(route, body), cfg = store.get();
+      if (cfg.autocomplete && requested !== modelKey(cfg.autocomplete)) {
+        const preflight = await inventory(signal);
+        const alias = preflight.find(t => modelKey(t.name) === requested);
+        const dedicated = preflight.find(t => modelKey(t.name) === modelKey(cfg.autocomplete));
+        // Equal manifest digests include model configuration. Shared weight blobs alone do not.
+        if (alias?.digest && alias.digest === dedicated?.digest && (await describe(dedicated, signal)).protected) {
+          if (stop) throw new RequestError(409, "The autocomplete model is reserved");
+          if (!cfg.groups[(await describe(alias, signal)).group]) throw new RequestError(409, "Model group is disabled");
+          requested = modelKey(dedicated.name);
+          body.model = dedicated.name;
+        }
+      }
+      const priority = cfg.models[requestModel]?.priority ?? 4,
         timeout = cfg.queueTimeoutSeconds * 1000;
       const start = performance.now();
-      const submit = (queue, fn) => queue.submit(requested, priority, timeout, signal, fn);
+      const submit = (queue, fn) => {
+        if (queue.status().active) event("waiting", { model: requested, requestId });
+        return queue.submit(requested, priority, timeout, signal, fn);
+      };
       const ctx = Number(body.options?.num_ctx ?? 0);
       if (!Number.isSafeInteger(ctx) || ctx < 0)
         throw new RequestError(400, "Invalid context length");
@@ -358,7 +408,7 @@ export function createScheduler({
           throw new RequestError(409, "Model group is disabled");
         if (stop) {
           if ((await residents(signal)).some((n) => modelKey(n) === requested))
-            await unload([tag.name], signal);
+            await unload([tag.name], signal, requestId);
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ model: tag.name, done: true, done_reason: "unload" }));
           return;
@@ -389,8 +439,7 @@ export function createScheduler({
           }
         }
         const old = model.protected ? [] : exclusive;
-        if (old.some((m) => cfg.models[modelKey(m.name)]?.pinned))
-          throw new RequestError(409, "A pinned model holds the exclusive slot");
+
         const options = {
           context: ctx,
           resident: current,
@@ -416,25 +465,29 @@ export function createScheduler({
         const switchAt = performance.now();
         await unload(
           old.map((m) => m.name),
-          signal,
+          signal, requestId,
         );
         if (!current || ctx > (current.context_length ?? 0)) {
           const host = await memory(true);
           admit(model, host, cfg, options);
           event("admitted", {
-            model: tag.name,
+            model: tag.name, requestId,
             available: host.available,
             pressure: host.pressure,
           });
         }
         signal.throwIfAborted();
-        const temporary = embedding.has(route) || model.group === "embedding";
-        if (model.pinned) body.keep_alive = -1;
-        else if (temporary) body.keep_alive = 0;
-        else if (body.keep_alive === undefined) body.keep_alive = cfg.idleSeconds + "s";
+        const preload = route === "/api/generate" && !body.prompt && !body.images?.length;
+        const manualEmbed = localOperation && route === "/api/embed" && Array.isArray(body.input) && !body.input.length;
+        const temporary = !manualEmbed && (embedding.has(route) || (model.group === "embedding" && !preload));
+        body.keep_alive = model.protected ? -1 : temporary ? 0 : cfg.idleSeconds;
+        if (!current) {
+          phases.set(requested, "loading");
+          event("loading", { model: tag.name, requestId });
+        }
         event("dispatch", {
           model: tag.name,
-          group: model.group,
+          group: model.group, requestId,
           waitMs: Math.round(performance.now() - start),
         });
         let restore = false;
@@ -452,14 +505,20 @@ export function createScheduler({
               restore = true;
               throw new RequestError(503, "Backend evicted protected autocomplete");
             }
-            if (!model.protected && (old.length || lastShared !== requested))
+            phases.delete(requested);
+            owned.add(requested);
+            if (!temporary && !current && !(await snapshot(signal)).some(m => modelKey(m.name) === requested || (tag.digest && tag.digest === m.digest)))
+              throw new RequestError(503, "Ollama did not confirm model load");
+            if (!model.protected && !temporary && (!current || old.length || lastShared !== requested))
               event("switch-ready", {
                 model: tag.name,
-                elapsedMs: Math.round(performance.now() - switchAt),
+                elapsedMs: Math.round(performance.now() - switchAt), requestId,
               });
             if (!model.protected) lastShared = requested;
           });
         } finally {
+          phases.delete(requested);
+          lastSharedUse = Date.now();
           switchingSmall = null;
           if ((temporary && !model.pinned) || restore) {
             const loaded = await residents();
@@ -481,6 +540,7 @@ export function createScheduler({
           const serveWarm = async () => {
             body.keep_alive = -1;
             await relayBody();
+            owned.add(requested);
           };
           if (duringSwitch()) {
             if (ctx <= switchingSmall.context) await serveWarm();
@@ -506,8 +566,8 @@ export function createScheduler({
           await submit(lane, run);
         });
       } else await submit(lane, run);
-      event("finished", {
-        model: requested,
+      event(res.statusCode >= 400 ? "error" : "finished", {
+        model: requestModel, requestId,
         elapsedMs: Math.round(performance.now() - start),
         status: res.statusCode,
       });
@@ -515,7 +575,7 @@ export function createScheduler({
       if (["ECONNREFUSED","ECONNRESET","UND_ERR_SOCKET"].includes(error.cause?.code))
         startup.reset();
       event("error", {
-        status: error.status ?? 503,
+        status: error.status ?? 503, model: requestModel, requestId,
         reason: error.status
           ? error.message
           : signal.aborted
@@ -534,6 +594,7 @@ export function createScheduler({
       }
     } finally {
       activeRequests--;
+      lastUse = Date.now();
       if (counted) requestBodies--;
       outstandingBytes -= charged;
     }
@@ -543,7 +604,7 @@ export function createScheduler({
   });
   server.control = {
     "POST /drain": async () => {
-      if (activeRequests || busy())
+      if (activeRequests || busy() || maintenance || changingSettings || initializing)
         throw new RequestError(409, "Active requests; wait for them to finish");
       draining = true;
       return { draining };
@@ -563,6 +624,7 @@ export function createScheduler({
         memory: await memory(),
         residents: lastResidents,
         residencyFresh,
+        activeRequests, phases: Object.fromEntries(phases), startupProblem,
         queue: lane.status(),
         autocompleteQueue: completionLane.status(),
         activity: history.slice(-120),
@@ -572,11 +634,48 @@ export function createScheduler({
     "GET /models": async () => {
       const list = [];
       for (const tag of await inventory()) list.push(await describe(tag));
-      return list;
+      return list.map(model => ({ ...model,
+        displayName: !store.get().models[modelKey(model.name)]?.displayName &&
+          list.some(other => other.name !== model.name && other.displayName === model.displayName)
+          ? model.name : model.displayName,
+        aliases: list.filter(other =>
+        other.name !== model.name && ((model.weight && model.weight === other.weight) ||
+        (model.digest && model.digest === other.digest) || model.parent === other.name ||
+        other.parent === model.name)).map(other => other.name) }));
     },
     "POST /settings": async (body) => {
-      if (busy()) throw new RequestError(409, "Wait for active requests");
-      store.save(body);
+      if (activeRequests || busy() || draining || maintenance || initializing || changingSettings)
+        throw new RequestError(409, "Wait for active requests");
+      changingSettings = true;
+      let resolveBarrier;
+      configurationBarrier = new Promise(resolve => { resolveBarrier = resolve; });
+      const before = store.get();
+      try {
+        validate(body);
+        if (body.autocomplete && body.groups.autocomplete) {
+          const selected = (await inventory()).find(t => modelKey(t.name) === modelKey(body.autocomplete));
+          if (!selected || !classify(selected, (await metadataFor(selected)).show, body).protected)
+            throw new RequestError(409, "Choose an installed completion model");
+        }
+        store.save(body);
+        if (before.autocomplete !== body.autocomplete || before.groups.autocomplete !== body.groups.autocomplete) {
+          if (before.autocomplete && owned.has(modelKey(before.autocomplete))) {
+            await releaseSelected(before.autocomplete);
+          }
+          await warmCompletion();
+        }
+        if (before.workMode !== body.workMode) await applyCurrentMode();
+      } catch (error) {
+        if (store.get() !== before) {
+          store.save(before);
+          startupProblem = "configuration";
+        }
+        throw error;
+      } finally {
+        changingSettings = false;
+        configurationBarrier = undefined;
+        resolveBarrier();
+      }
       return store.get();
     },
     "POST /model": async ({ model, action }) => {
@@ -584,13 +683,20 @@ export function createScheduler({
         throw new RequestError(400, "Invalid model action");
       const body = { model, stream: false };
       if (action === "unload") body.keep_alive = 0;
-      const r = await fetch(publicBase + "/api/generate", {
+      let route = "/api/generate";
+      if (action === "load" && await embeddingOnly(model)) {
+        route = "/api/embed";
+        body.input = [];
+      }
+      const r = await fetch(publicBase + route, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-residency-local": localModelToken },
         body: JSON.stringify(body),
       });
       const out = await r.json();
       if (!r.ok) throw new RequestError(r.status, out.error);
+      if (action === "load" && !(await residents()).some(n => modelKey(n) === modelKey(model)))
+        throw new RequestError(409, "Model did not remain resident");
       return { done: out.done };
     },
     "POST /clear": async () => {
@@ -600,6 +706,107 @@ export function createScheduler({
     },
     "GET /defaults": async () => defaults(),
   };
+  async function embeddingOnly(name) {
+    const tag = (await inventory()).find(t => modelKey(t.name) === modelKey(name));
+    if (!tag) return false;
+    const caps = (await describe(tag)).capabilities;
+    return caps.includes("embedding") && !caps.includes("completion");
+  }
+  async function releaseSelected(name) {
+    return lane.submit(modelKey(name), 0, 30000, new AbortController().signal, async () => {
+      if ((await residents()).some(n => modelKey(n) === modelKey(name))) await unload([name]);
+    });
+  }
+  async function warmCompletion() {
+    const cfg = store.get();
+    if (cfg.autocomplete && cfg.groups.autocomplete) {
+      const tag = (await inventory()).find(t => modelKey(t.name) === modelKey(cfg.autocomplete));
+      if (!tag || !(await describe(tag)).protected)
+        throw new RequestError(409, "Choose an installed completion model");
+      // A native empty generate applies an infinite lifetime, including to a pre-existing runner.
+      await server.control["POST /model"]({ model: tag.name, action: "load" });
+    }
+    startupProblem = null;
+  }
+  async function applyCurrentMode() {
+    const cfg = store.get();
+    for (const m of await snapshot()) {
+      if (modelKey(m.name) === modelKey(cfg.autocomplete)) continue;
+      await lane.submit(modelKey(m.name), 0, 30000, new AbortController().signal, async () => {
+        if (!(await residents()).some(n => modelKey(n) === modelKey(m.name))) return;
+        const embed = await embeddingOnly(m.name);
+        await native(embed ? "/api/embed" : "/api/generate", undefined, { model: m.name, stream: false, ...(embed ? { input: [] } : {}),
+          options: m.context_length ? { num_ctx: m.context_length } : {}, keep_alive: cfg.idleSeconds }, 90000);
+        owned.add(modelKey(m.name));
+        lastSharedUse = Date.now();
+      });
+    }
+  }
+  server.initialize = async () => {
+    if (initializing) return;
+    initializing = true;
+    try {
+      await startup.wait(new AbortController().signal);
+      await warmCompletion();
+      await applyCurrentMode();
+    } catch {
+      startupProblem = "initialization";
+      event("error", { reason: "Could not initialize configured models" });
+    } finally { initializing = false; }
+  };
+  async function releaseOwned() {
+    const names = (await residents()).filter(n => owned.has(modelKey(n)));
+    await unload(names);
+  }
+  server.control["POST /release-idle"] = async () => {
+    if (!draining || activeRequests || busy() || maintenance) throw new RequestError(409, "Wait for active requests");
+    await releaseOwned();
+    return { released: true };
+  };
+  server.maintain = async () => {
+    if (activeRequests || busy() || draining || maintenance || initializing || changingSettings) return;
+    if (startupProblem) { await server.initialize(); return; }
+    maintenance = true;
+    try {
+      const state = demandState?.();
+      if (state && !state.running && Date.now() - Math.max(lastUse, state.changed) >= idleDebounce) {
+        idleRelease = releaseOwned();
+        try {
+          await idleRelease;
+          const latest = demandState();
+          if (latest && !latest.running && !activeRequests && Date.now() - latest.changed >= idleDebounce)
+            onIdle?.();
+          else if (store.get().autocomplete) setImmediate(() => server.initialize());
+        } finally { idleRelease = undefined; }
+        return;
+      }
+      const cfg = store.get(), selected = modelKey(cfg.autocomplete);
+      if (cfg.autocomplete && cfg.groups.autocomplete && Date.now() - lastPinCheck >= 60_000) {
+        lastPinCheck = Date.now();
+        if (!(await residents()).some(n => modelKey(n) === selected)) await warmCompletion();
+      }
+      if (![...owned].some(n => n !== selected)) return;
+      const host = await memory();
+      if (activeRequests || busy() || draining) return;
+      const expired = cfg.idleSeconds > 0 && Date.now() - lastSharedUse >= cfg.idleSeconds * 1000;
+      if (host.pressure === "normal" && !expired) return;
+      await lane.submit("maintenance", 0, 30000, new AbortController().signal, async () => {
+        if (activeRequests) return;
+        const running = await residents();
+        for (const name of [...owned].filter(n => n !== selected)) {
+          if (!running.some(n => modelKey(n) === name)) {
+            owned.delete(name);
+            event("unloaded", { models: [name] });
+          } else if (!activeRequests) await unload([name]);
+        }
+      });
+    } finally { maintenance = false; }
+  };
+  const timer = setInterval(() => server.maintain().catch(() => {
+    event("error", { reason: "Idle memory check failed" });
+  }), maintenanceInterval);
+  timer.unref();
+  server.on("close", () => clearInterval(timer));
   return server;
 }
 
@@ -611,10 +818,24 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const dir =
     process.env.RESIDENCY_HOME ??
     join(homedir(), "Library/Application Support/Ollama Residency Scheduler");
+  if (process.env.RESIDENCY_OWN_BACKEND) {
+    execFile("/bin/launchctl", ["kickstart", process.env.RESIDENCY_OWN_BACKEND], () => {});
+  }
   const store = settingsStore(dir, process.env.RESIDENCY_AUTOCOMPLETE ?? defaults().autocomplete);
   const journal = activityLog(dir);
   const server = createScheduler({
     journal,
+    demandState: process.env.RESIDENCY_STARTUP === "demand" ? () => {
+      try {
+        const state = JSON.parse(readFileSync(join(dir, "workspace.json"), "utf8"));
+        process.kill(state.pid, 0);
+        return state;
+      } catch { return undefined; } // Keep serving if the observer is unavailable.
+    } : undefined,
+    onIdle: () => {
+      server.close(() => process.exit(0));
+      server.closeIdleConnections();
+    },
     log: (line) => journal.write(line),
     upstream: `http://127.0.0.1:${backend}`,
     store,
@@ -627,6 +848,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   });
   try {
     await controlServer(join(dir, "control.sock"), server.control);
+    void server.initialize();
   } catch (e) {
     server.close();
     throw e;

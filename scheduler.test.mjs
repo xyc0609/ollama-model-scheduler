@@ -3,12 +3,14 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { defaults } from "./policy.mjs";
 import { createScheduler } from "./scheduler.mjs";
 
 const small = "autocomplete:7b";
 const first = "chat:27b";
 const second = "new-model:30b";
 const embed = "embed:latest";
+const smallAlias = "completion-alias:latest";
 
 async function listen(t, server) {
   server.listen(0, "127.0.0.1");
@@ -20,7 +22,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function setup(t, { stalled = false, delayNewRunner = false } = {}) {
+async function setup(t, { stalled = false, delayNewRunner = false, pressure = () => "normal", options = {} } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
   let releaseOld;
@@ -40,9 +42,9 @@ async function setup(t, { stalled = false, delayNewRunner = false } = {}) {
       if (req.url === "/api/version") return json({version:"fixture"});
       if (req.url === "/api/tags")
         return json({
-          models: [small, first, second, embed].map((name) => ({
+          models: [small, first, second, embed, smallAlias].map((name) => ({
             name,
-            digest: name,
+            digest: name === smallAlias ? small : name,
             size: 1024 ** 3,
           })),
         });
@@ -85,13 +87,14 @@ async function setup(t, { stalled = false, delayNewRunner = false } = {}) {
     upstream: endpoint,
     autocomplete: small,
     unloadTimeout: 250,
-    memory: async () => ({ available: 120 * 1024 ** 3, pressure: "normal" }),
+    ...options,
+    memory: async () => ({ available: 120 * 1024 ** 3, pressure: pressure() }),
     log() {},
   });
   const gateway = await listen(t, scheduler);
   const post = (path, body) =>
     fetch(gateway + path, { method: "POST", body: JSON.stringify(body) });
-  return { loaded, events, post, releaseOld, newRunner, control: scheduler.control };
+  return { loaded, events, post, releaseOld, newRunner, maintain: scheduler.maintain, control: scheduler.control };
 }
 
 test("a second large request waits for the first stream and for confirmed unload", async (t) => {
@@ -184,4 +187,51 @@ test("concurrent first requests wait for the backend without replaying inference
   const result = await Promise.all([fetch(gateway+"/api/tags"),fetch(gateway+"/api/ps")]);
   for(const response of result){assert.equal(response.status,200);assert.deepEqual(await response.json(),{models:[]});}
   assert.equal(probes,2);
+});
+
+test("critical pressure releases a verified idle main model and preserves an active stream and completion", async t => {
+  let level = "normal";
+  const { post, loaded, releaseOld, maintain } = await setup(t, {pressure: () => level});
+  const stream = await post("/api/chat", {model: first, stream: true});
+  level = "critical";
+  await maintain();
+  assert.deepEqual([...loaded], [small, first]);
+  releaseOld();
+  await stream.text();
+  await delay(10);
+  await maintain();
+  assert.deepEqual([...loaded], [small]);
+});
+
+test("mode takes precedence over caller duration, including OpenAI and a legacy main pin", async t => {
+  let config = { ...defaults(), autocomplete: small, models: { [first]: { pinned: true } } };
+  const store = { get: () => config, save: value => { config = value; } };
+  const { post, events, control } = await setup(t, { options: {store} });
+  for (const [mode, seconds] of [["eco",180],["balanced",900],["performance",-1]]) {
+    await control["POST /settings"]({ ...config, workMode: mode });
+    const res = await post("/v1/completions", { model: first, prompt: "hi", keep_alive: 0 });
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(events.at(-1).body.keep_alive, seconds);
+    await delay(5);
+  }
+  assert.equal((await post("/api/chat",{model:second})).status,200);
+});
+
+test("failed selection retains the prior configuration", async t => {
+  let config = { ...defaults(), autocomplete: small };
+  const store = { get: () => config, save: value => {config = value;} };
+  const {control} = await setup(t, { options: {store} });
+  await assert.rejects(control["POST /settings"]({...config, autocomplete: first}), {status:409});
+  assert.equal(config.autocomplete, small);
+});
+
+test("an identical manifest alias uses the protected runner and cannot release it", async t => {
+  const {post,events,loaded}=await setup(t);
+  const r=await post("/api/generate",{model:smallAlias,prompt:"code",keep_alive:0});
+  assert.equal(r.status,200);
+  assert.equal(events.at(-1).body.model,small);
+  assert.equal(events.at(-1).body.keep_alive,-1);
+  assert.deepEqual([...loaded],[small,first]);
+  assert.equal((await post("/api/generate",{model:smallAlias,keep_alive:0})).status,409);
 });

@@ -11,6 +11,9 @@ import {
   renameSync,
   constants,
 } from "node:fs";
+import { defaults, migrateSettings } from "./policy.mjs";
+import { settingsStore } from "./control.mjs";
+import { connect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +33,23 @@ const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
 const file = (l) => join(agents, l + ".plist");
+const jobPath = j => j.path ?? file(j.id);
+const jobRunning = id => {
+  const info = spawnSync("/bin/launchctl", ["print", domain + "/" + id], {encoding: "utf8"});
+  return info.status === 0 && /^\s*pid = \d+$/m.test(info.stdout);
+};
+const control = path => run("/usr/bin/curl", ["-fsS", "--max-time", "65", "-X", "POST",
+  "--unix-socket", join(root, "control.sock"), "http://localhost/" + path]);
+const drain = () => {
+  try { control("drain"); } catch { throw Error("Wait for active requests or backend recovery"); }
+};
+const modes = ["login", "demand", "manual"];
+function choice(mode, ids) {
+  if (!modes.includes(mode) || !Array.isArray(ids) || ids.length > 100 ||
+      ids.some(id => typeof id !== "string" || !/^[a-zA-Z0-9.-]{1,240}$/.test(id)))
+    throw Error("Invalid startup settings");
+  return { mode, apps: [...new Set(ids)] };
+}
 const run = (bin, args, options = {}) =>
   execFileSync(bin, args, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], ...options }).trim();
 const launch = (...args) => run("/bin/launchctl", args);
@@ -55,11 +75,56 @@ function listeners(p) {
     throw Error("Cannot verify port ownership");
   return [...new Set(v.stdout.trim().split(/\s+/).filter(Boolean))];
 }
-async function waitHealth(p, managed) {
-  for (let i = 0; i < 50; i++) {
+// The official GUI can start an empty duplicate in the short interval between
+// two launchd jobs on the default port. Reclaim only that verified idle child.
+function competingChild(p) {
+  if (test || p !== 11434) return null;
+  const owners = listeners(p);
+  if (owners.length !== 1) return null;
+  const pid = owners[0];
+  if (run("/bin/ps", ["-p",pid,"-o","comm="]) !== ollama) return null;
+  const parent = run("/bin/ps",["-p",pid,"-o","ppid="]);
+  return run("/bin/ps",["-p",parent,"-o","comm="]) === ollamaApp + "/Contents/MacOS/Ollama" ? Number(pid) : null;
+}
+async function portReleased(p) {
+  return new Promise(resolve => {
+    const connection = connect(p, "127.0.0.1");
+    connection.once("error", e => resolve(e.code === "ECONNREFUSED"));
+    connection.once("connect", () => { connection.destroy(); resolve(false); });
+  });
+}
+async function bootstrapGateway(id, path, p, previous) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const duplicate = previous === "legacy" ? competingChild(p) : null;
+    if (duplicate) {
+      const result = JSON.parse(run("/usr/bin/curl", ["-fsS","--max-time","2","-H","Connection: close",
+        "http://127.0.0.1:"+p+"/api/ps"]));
+      const activity = spawnSync("/usr/sbin/lsof",["-nP","-a","-p",String(duplicate),"-iTCP","-sTCP:ESTABLISHED"],{encoding:"utf8"});
+      if (!Array.isArray(result.models) || result.models.length || activity.status !== 1 || activity.stderr.trim() ||
+          /partial-|\/models\/blobs\//.test(run("/usr/sbin/lsof",["-p",String(duplicate)])))
+        throw Error("Competing Ollama service has active work; wait for it to finish");
+      if (live(id)) launch("bootout",domain+"/"+id);
+      if (competingChild(p) !== duplicate) continue;
+      process.kill(duplicate,"SIGTERM");
+      const until = Date.now() + 2000;
+      while (!(await portReleased(p)) && Date.now() < until) await delay(5);
+    }
+    try { if (!live(id)) launch("bootstrap",domain,path); }
+    catch (error) {
+      if (previous !== "legacy" || !competingChild(p)) throw error;
+      continue;
+    }
+    if (previous !== "legacy" || !competingChild(p)) return;
+  }
+  throw Error("Could not reserve the proxy port");
+}
+async function waitHealth(p, managed, reclaim) {
+  const until = Date.now() + 75000;
+  while (Date.now() < until) {
+    let conflict = false;
     try {
       const r = await fetch("http://127.0.0.1:" + p + "/api/version", {
-        signal: AbortSignal.timeout(750),
+        signal: AbortSignal.timeout(750), headers: {connection:"close"},
       });
       if (
         r.ok &&
@@ -67,8 +132,11 @@ async function waitHealth(p, managed) {
         (await r.json()).version
       )
         return;
+      conflict = managed && r.ok && r.headers.get("x-ollama-residency") !== "1";
+      await r.body?.cancel();
     } catch {}
-    await delay(200);
+    if (conflict && reclaim) await reclaim();
+    await delay(250);
   }
   throw Error("Service health check failed on port " + p);
 }
@@ -80,7 +148,7 @@ function competingLogin(publicPort) {
       !info.stdout.includes("Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel")) return false;
   return !launch("print-disabled",domain).includes('"'+vendorLogin+'" => disabled');
 }
-function formatJob(id, args, env) {
+function formatJob(id, args, env, options = {}) {
   const log = join(root, id + ".log");
   return (
     run("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", "--", "-"], {
@@ -91,6 +159,7 @@ function formatJob(id, args, env) {
         ...(env.RESIDENCY_PORT && args[0] !== process.execPath ? {Sockets:{Gateway:{SockFamily:"IPv4",SockType:"stream",SockNodeName:"127.0.0.1",SockServiceName:Number(env.RESIDENCY_PORT)}}}:{}),
         RunAtLoad: true,
         KeepAlive: true,
+        ...options,
         ThrottleInterval: 5,
         WorkingDirectory: root,
         StandardOutPath: log,
@@ -100,12 +169,18 @@ function formatJob(id, args, env) {
   );
 }
 function safeRemoveJob(j) {
-  if (existsSync(file(j.id)) && hash(readFileSync(file(j.id))) !== j.hash)
+  if (existsSync(jobPath(j)) && hash(readFileSync(jobPath(j))) !== j.hash)
     throw Error("Changed LaunchAgent; restore requires review: " + j.id);
   if (live(j.id)) launch("bootout", domain + "/" + j.id);
-  if (existsSync(file(j.id))) unlinkSync(file(j.id));
+  if (existsSync(jobPath(j))) unlinkSync(jobPath(j));
 }
 async function restore(s) {
+  for (const j of s.jobs) {
+    if (existsSync(jobPath(j)) && hash(readFileSync(jobPath(j))) !== j.hash)
+      throw Error("Changed LaunchAgent; restore requires review: " + j.id);
+  }
+  if (s.previous === "legacy" && hash(readFileSync(join(s.backup, "gateway.plist"))) !== s.legacyHash)
+    throw Error("Backup checksum mismatch");
   for (const j of [...s.jobs].reverse()) safeRemoveJob(j);
   if (s.previous === "legacy") {
     const f = file(legacy + "gateway");
@@ -114,8 +189,8 @@ async function restore(s) {
     if (!existsSync(f)) copyFileSync(join(s.backup, "gateway.plist"), f, constants.COPYFILE_EXCL);
     if (hash(readFileSync(f)) !== s.legacyHash)
       throw Error("Existing gateway plist conflicts with backup");
-    if (!live(legacy + "gateway")) launch("bootstrap", domain, f);
-    await waitHealth(s.port, true);
+    await bootstrapGateway(legacy + "gateway", f, s.port, "legacy");
+    await waitHealth(s.port, true, () => bootstrapGateway(legacy + "gateway", f, s.port, "legacy"));
   } else if (s.previous === "app") {
     run("/usr/bin/open", ["-gj", "-a", ollamaApp]);
     await waitHealth(s.port, false);
@@ -123,8 +198,8 @@ async function restore(s) {
   if (s.vendorLoginHeld) launch("enable",domain+"/"+vendorLogin);
   if (existsSync(statePath)) unlinkSync(statePath);
 }
-async function install(p, b) {
-  if (existsSync(statePath))
+async function install(p, b, startup = choice("login", []), startManual = true, prior = null) {
+  if (!prior && existsSync(statePath))
     throw Error("Already installed or a recovery is pending; disable first");
   if (p === b) throw Error("Choose distinct proxy and backend ports");
   if (!existsSync(ollama)) throw Error("Ollama.app is required");
@@ -132,8 +207,9 @@ async function install(p, b) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const gateway = label + ".gateway",
     backend = label + ".backend";
-  for (const l of [gateway, backend])
-    if (live(l) || existsSync(file(l))) throw Error("LaunchAgent already exists: " + l);
+  for (const l of [gateway, backend, label + ".workspace"])
+    if (!prior?.jobs.some(j => j.id === l) && (live(l) || existsSync(file(l))))
+      throw Error("LaunchAgent already exists: " + l);
   const backup = join(
     root,
     "backups",
@@ -148,9 +224,16 @@ async function install(p, b) {
     if (existsSync(join(root, f))) copyFileSync(join(root, f), join(backup, f));
   const owned = listeners(p),
     up = listeners(b);
-  let previous = "none",
-    legacyHash = "";
-  if (!test && p === 11434 && b === 11435 && live(legacy + "gateway") && live(legacy + "backend")) {
+  let previous = prior?.previous ?? "none", legacyHash = prior?.legacyHash ?? "";
+  const previousJobs = [];
+  if (prior) {
+    for (const job of prior.jobs) {
+      const contents = readFileSync(jobPath(job));
+      if (hash(contents) !== job.hash) throw Error("Changed LaunchAgent: " + job.id);
+      copyFileSync(jobPath(job), join(backup, job.id + ".plist"));
+      previousJobs.push({ ...job, contents, registered: live(job.id) });
+    }
+  } else if (!test && p === 11434 && b === 11435 && live(legacy + "gateway") && live(legacy + "backend")) {
     const g = plist(file(legacy + "gateway")),
       be = plist(file(legacy + "backend"));
     const pidMatch = (l, pids) =>
@@ -186,73 +269,132 @@ async function install(p, b) {
       throw Error("Unknown process owns proxy port");
     previous = "app";
   }
-  if (owned.length) {
-    const active = spawnSync(
-      "/usr/sbin/lsof",
-      ["-nP", "-a", "-p", owned[0], "-iTCP", "-sTCP:ESTABLISHED"],
-      { encoding: "utf8" },
-    );
-    if (active.status === 0)
-      throw Error("Existing service has open connections; wait until clients are idle");
-    if (active.status !== 1 || active.stderr.trim())
-      throw Error("Cannot verify whether clients are idle");
+  if (!prior && owned.length) {
+    // The previous gateway keeps idle backend connections briefly after a
+    // successful health check. Give them time to close before declaring it busy.
+    const idleDeadline = Date.now() + 10000;
+    while (true) {
+      const active = spawnSync("/usr/sbin/lsof",
+        ["-nP","-a","-p",owned[0],"-iTCP","-sTCP:ESTABLISHED"], {encoding:"utf8"});
+      if (active.status === 1 && !active.stderr.trim()) break;
+      if (active.status !== 0) throw Error("Cannot verify whether clients are idle");
+      if (Date.now() >= idleDeadline) throw Error("Existing service has open connections; wait until clients are idle");
+      await delay(400);
+    }
+  }
+  if (!prior && previous === "legacy" && !existsSync(join(root, "settings.json"))) {
+    const oldJob = plist(file(legacy + "gateway"));
+    const script = readFileSync(oldJob.ProgramArguments.at(-1), "utf8");
+    const selected = oldJob.EnvironmentVariables?.RESIDENCY_AUTOCOMPLETE ??
+      /process\.env\.RESIDENCY_AUTOCOMPLETE\s*\?\?\s*"([^"]+)"/.exec(script)?.[1];
+    if (selected) settingsStore(root).save({ ...defaults(), autocomplete: selected });
   }
   const activator=join(runtime,"socket-launch");
   const bundled=join(src,"../Helpers/socket-launch");
   if(existsSync(bundled))copyFileSync(bundled,activator,constants.COPYFILE_EXCL);
   else run("/usr/bin/xcrun",["clang","-Os","-Wall","-Werror",join(src,"macos/activate.c"),"-o",activator]);
+  const observer = join(runtime, "workspace-observer");
+  if (startup.mode === "demand") {
+    const helper = join(src, "../Helpers/workspace-observer");
+    if (existsSync(helper)) copyFileSync(helper, observer, constants.COPYFILE_EXCL);
+    else run("/usr/bin/xcrun", ["swiftc", "-O", join(src, "macos/WorkspaceObserver.swift"), "-o", observer]);
+  }
+  const privateJobs = join(backup, "jobs");
+  mkdirSync(privateJobs, { mode: 0o700 });
   const entries = [];
   if (previous !== "legacy")
     entries.push([
       backend,
       [ollama, "serve"],
-      { OLLAMA_HOST: "127.0.0.1:" + b, OLLAMA_MAX_LOADED_MODELS: "2", OLLAMA_NO_CLOUD: "1" },
+      { OLLAMA_HOST: "127.0.0.1:" + b, OLLAMA_MAX_LOADED_MODELS: "2", OLLAMA_NO_CLOUD: "1",
+        ...(test && process.env.ORS_TEST_MODELS ? { OLLAMA_MODELS: process.env.ORS_TEST_MODELS } : {}) },
+      startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
     ]);
   entries.push([
     gateway,
-    // Preserve the normal Node bind during a live handover of a previously occupied port.
-    // Fresh installations can register the unused socket directly with launchd.
-    [...(previous === "none" ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
-    { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b) },
+    // Register the listener before Node starts, including during a legacy migration.
+    [...(startup.mode !== "manual" ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
+    { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b),
+      RESIDENCY_STARTUP: startup.mode,
+      ...(previous !== "legacy" && startup.mode === "demand" ? { RESIDENCY_OWN_BACKEND: domain + "/" + backend } : {}) },
+    startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
   ]);
-  const jobs = entries.map(([id, args, env]) => ({ id, xml: formatJob(id, args, env) }));
+  if (startup.mode === "demand")
+    entries.push([label + ".workspace", [observer, root, String(p), gateway, ...startup.apps], {}, {}]);
+  const jobs = entries.map(([id, args, env, opts]) => ({
+    id, xml: formatJob(id, args, env, opts),
+    path: startup.mode === "manual" ? join(privateJobs, id + ".plist") : file(id)
+  }));
   const s = {
     previous,
     legacyHash,
-    vendorLoginHeld: competingLogin(p),
-    backup,
+    vendorLoginHeld: prior?.vendorLoginHeld ?? competingLogin(p),
+    backup: prior?.backup ?? backup,
     port: p,
     backendPort: b,
-    jobs: jobs.map((j) => ({ id: j.id, hash: hash(j.xml) })),
+    startup, version: 2,
+    jobs: jobs.map((j) => ({ id: j.id, path: j.path, hash: hash(j.xml) })),
   };
-  atomic(statePath, s);
+  const removed = [], created = [];
   try {
-    if(s.vendorLoginHeld) launch("disable",domain+"/"+vendorLogin);
-    if (previous === "legacy") {
+    if (prior) {
+      if (jobRunning(gateway)) {
+        drain();
+        if (prior.version === 2 && startup.mode !== "login") control("release-idle");
+      }
+      for (const j of [...previousJobs].reverse()) {
+        safeRemoveJob(j);
+        removed.push(j);
+      }
+    }
+    atomic(statePath, s);
+    for (const j of jobs) {
+      writeFileSync(jobPath(j), j.xml, { mode: 0o600, flag: "wx" });
+      created.push(j);
+    }
+    if(!prior && s.vendorLoginHeld) launch("disable",domain+"/"+vendorLogin);
+    if (!prior && previous === "legacy") {
       launch("bootout", domain + "/" + legacy + "gateway");
       unlinkSync(file(legacy + "gateway"));
     }
-    if (previous === "app") {
+    if (!prior && previous === "app") {
       run("/usr/bin/osascript", ["-e", 'tell application id "com.electron.ollama" to quit']);
       for (let i = 0; i < 30 && listeners(p).length; i++) await delay(200);
       if (listeners(p).length) throw Error("Ollama did not release its port");
     }
-    for (const j of jobs) {
-      writeFileSync(file(j.id), j.xml, { mode: 0o600, flag: "wx" });
-      launch("bootstrap", domain, file(j.id));
+    // Reserve the gateway socket first. Cold requests wait for backend readiness.
+    const order = previous === "legacy" ? [...jobs].sort((a,b) => Number(b.id === gateway) - Number(a.id === gateway)) : jobs;
+    for (const j of order) {
+      if (startup.mode === "manual" && !startManual) continue;
+      if (j.id === gateway) await bootstrapGateway(j.id, jobPath(j), p, previous);
+      else launch("bootstrap", domain, jobPath(j));
     }
-    await waitHealth(p, true);
+    if (startup.mode === "login" || (startup.mode === "manual" && startManual)) {
+      const j = jobs.find(job => job.id === gateway);
+      await waitHealth(p, true, previous === "legacy" ? () => bootstrapGateway(gateway,jobPath(j),p,previous) : undefined);
+    }
   } catch (e) {
-    await restore(s);
+    if (prior) {
+      for (const j of created.reverse()) safeRemoveJob({ ...j, hash: hash(j.xml) });
+      atomic(statePath, prior);
+      for (const j of removed.reverse()) {
+        writeFileSync(jobPath(j), j.contents, { mode: 0o600, flag: "wx" });
+        if (j.registered) launch("bootstrap", domain, jobPath(j));
+      }
+      if (jobRunning(gateway)) { try { control("resume"); } catch {} }
+    } else await restore(s);
     throw e;
   }
   return { active: true, backup, port: p };
 }
 async function main() {
-  const [action, p, b] = process.argv.slice(2);
+  const [action, p, b, mode = "login", jsonApps = "[]"] = process.argv.slice(2);
+  const state = () => JSON.parse(readFileSync(statePath, "utf8"));
+  const prefPath = join(root, "startup.json");
+  const pref = () => existsSync(prefPath) ? JSON.parse(readFileSync(prefPath, "utf8")) : choice("manual", []);
   if (action === "status") {
     console.log(
-      JSON.stringify({ installed: existsSync(statePath), running: live(label + ".gateway"), root }),
+      JSON.stringify({ installed: existsSync(statePath), running: jobRunning(label + ".gateway"), startup: existsSync(statePath) ? (state().startup ?? choice("login", [])) : pref(), root }),
     );
     return;
   }
@@ -271,41 +413,61 @@ async function main() {
   }
   writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
   try {
-    if (action === "install")
-      console.log(JSON.stringify(await install(port(p, 11434), port(b, 11435))));
-    else if (["disable", "remove"].includes(action)) {
-      if (!existsSync(statePath)) return;
-      const s = JSON.parse(readFileSync(statePath, "utf8"));
-      const control = (path) =>
-        run("/usr/bin/curl", [
-          "-fsS",
-          "--max-time",
-          "5",
-          "-X",
-          "POST",
-          "--unix-socket",
-          join(root, "control.sock"),
-          "http://localhost/" + path,
-        ]);
-      if (live(label + ".gateway")) {
-        try {
-          control("drain");
-        } catch {
-          throw Error("Could not drain the gateway; wait for active requests and retry");
+    if (action === "install") {
+      const startup = choice(mode, JSON.parse(jsonApps));
+      const result = await install(port(p, 11434), port(b, 11435), startup);
+      atomic(prefPath, startup);
+      console.log(JSON.stringify(result));
+    } else if (action === "configure" || action === "upgrade") {
+      const oldState = existsSync(statePath) ? state() : null;
+      if (action === "upgrade" && (!oldState || oldState.version === 2)) return;
+      const next = action === "upgrade" ? (oldState.startup ?? choice("login", [])) : choice(p, JSON.parse(b ?? "[]"));
+      if (existsSync(statePath)) {
+        const old = state();
+        if (jobRunning(label + ".gateway")) {
+          if (action === "upgrade" && !existsSync(join(root, "settings.json"))) {
+            const snapshot = JSON.parse(run("/usr/bin/curl", ["-fsS", "--max-time", "5", "--unix-socket",
+              join(root, "control.sock"), "http://localhost/status"]));
+            if (snapshot.settings) settingsStore(root).save(migrateSettings(snapshot.settings));
+          }
+        }
+        await install(old.port, old.backendPort, next, false, old);
+      }
+      atomic(prefPath, next);
+    } else if (action === "start") {
+      const s = state();
+      for (const j of s.jobs) {
+        if (hash(readFileSync(jobPath(j))) !== j.hash) throw Error("Changed LaunchAgent");
+        if (!live(j.id)) {
+          if (j.id === label + ".gateway") await bootstrapGateway(j.id, jobPath(j), s.port, s.previous);
+          else launch("bootstrap", domain, jobPath(j));
         }
       }
-      try {
-        await restore(s);
-      } catch (error) {
-        if (live(label + ".gateway")) {
-          try {
-            control("resume");
-          } catch {}
-        }
+      if (!jobRunning(label + ".gateway")) launch("kickstart", domain + "/" + label + ".gateway");
+      await waitHealth(s.port, true);
+    } else if (action === "stop") {
+      const s = state();
+      if (s.startup?.mode !== "manual") throw Error("Select manual startup first");
+      if (jobRunning(label + ".gateway")) {
+        drain();
+        try { control("release-idle"); }
+        catch (e) { control("resume"); throw e; }
+      }
+      for (const j of [...s.jobs].reverse()) if (live(j.id)) launch("bootout", domain + "/" + j.id);
+    } else if (["disable", "remove"].includes(action)) {
+      if (!existsSync(statePath)) return;
+      const s = state();
+      if (jobRunning(label + ".gateway")) drain();
+      try { await restore(s); }
+      catch (error) {
+        if (jobRunning(label + ".gateway")) { try { control("resume"); } catch {} }
         throw error;
       }
       console.log(JSON.stringify({ restored: s.previous, backup: s.backup }));
-    } else throw Error("Expected status, install, disable or remove");
+    } else if (action === "settings") {
+      if (jobRunning(label + ".gateway")) throw Error("Save through the running service");
+      settingsStore(root).save(migrateSettings(JSON.parse(p)));
+    } else throw Error("Unknown service action");
   } finally {
     unlinkSync(lock);
   }

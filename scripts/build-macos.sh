@@ -9,8 +9,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/cache"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 # CLT 27.2 does not ship the new SwiftUI StateMacro plugin. The 26 SDK provides the property wrapper.
 if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; fi
-xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/Manager.swift -o "$app/Contents/MacOS/ResidencyManager"
+xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/Manager.swift macos/Pages.swift -o "$app/Contents/MacOS/ResidencyManager"
 mkdir -p "$app/Contents/Helpers"
+xcrun swiftc -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/WorkspaceObserver.swift -o "$app/Contents/Helpers/workspace-observer"
+codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/Helpers/workspace-observer"
 xcrun clang -Os -Wall -Werror -target arm64-apple-macos14.0 -isysroot "$sdk" macos/activate.c -o "$app/Contents/Helpers/socket-launch"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/Helpers/socket-launch"
 cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs LICENSE "$app/Contents/Resources/"
@@ -20,7 +22,7 @@ xattr -cr "$app"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app"
 codesign --verify --strict --verbose=2 "$app"
 ln -s /Applications "$stage/image/Applications"
-dmg="Ollama-Residency-Scheduler-0.1.0-rc.1-arm64.dmg"
+dmg="Ollama-Residency-Scheduler-2.0.0-arm64.dmg"
 hdiutil create -quiet -volname "Ollama Residency Scheduler" -srcfolder "$stage/image" -format UDZO "$stage/$dmg"
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then codesign --sign "$SIGN_IDENTITY" "$stage/$dmg"; fi
 hdiutil verify "$stage/$dmg" >/dev/null

@@ -18,13 +18,23 @@ export function key(name) {
   return id.split("/").at(-1).includes(":") ? id : id + ":latest";
 }
 
+export const residencySeconds = { eco: 180, balanced: 900, performance: -1 };
+
+export function migrateSettings(value) {
+  if (value.workMode !== undefined) return validate(value);
+  // Map the previous custom duration to the closest supported finite policy.
+  const workMode = value.idleSeconds <= 180 ? "eco" : "balanced";
+  return validate({ ...defaults(), ...value, workMode, idleSeconds: residencySeconds[workMode] });
+}
+
 export function defaults() {
   return {
     maxResident: 2,
     reserveGiB: 8,
-    idleSeconds: 300,
+    workMode: "balanced",
+    idleSeconds: 900,
     queueTimeoutSeconds: 180,
-    autocomplete: "qwen2.5-coder:7b-base",
+    autocomplete: "",
     groups: { llm: 1, autocomplete: 1, embedding: 1 },
     models: {},
   };
@@ -41,12 +51,13 @@ export function validate(config) {
     throw new PolicyError(400, "Unknown setting");
   bounded(config.maxResident, 1, 2, "maxResident");
   bounded(config.reserveGiB, 1, 2048, "reserveGiB");
-  bounded(config.idleSeconds, 0, 604800, "idleSeconds");
+  if (!Object.hasOwn(residencySeconds, config.workMode))
+    throw new PolicyError(400, "Unknown work mode");
+  config.idleSeconds = residencySeconds[config.workMode];
   bounded(config.queueTimeoutSeconds, 1, 86400, "queueTimeoutSeconds");
   if (
     typeof config.autocomplete !== "string" ||
-    config.autocomplete.length > 256 ||
-    !config.autocomplete.trim()
+    config.autocomplete.length > 256
   )
     throw new PolicyError(400, "Choose a completion model");
   if (!record(config.groups) || !record(config.models))
@@ -65,9 +76,13 @@ export function validate(config) {
       id !== key(id) ||
       id.length > 256 ||
       Object.hasOwn(Object.prototype, id) ||
-      Object.keys(rule).some((k) => !["group", "pinned", "priority"].includes(k))
+      Object.keys(rule).some((k) => !["group", "pinned", "priority", "displayName", "purpose"].includes(k))
     )
       throw new PolicyError(400, "Invalid model rule");
+    for (const field of ["displayName", "purpose"]) {
+      if (rule[field] !== undefined && (typeof rule[field] !== "string" || rule[field].length > 120))
+        throw new PolicyError(400, "Invalid model description");
+    }
     if (rule.group !== undefined && !Object.hasOwn(config.groups, rule.group))
       throw new PolicyError(400, "Unknown model group");
     if (rule.priority !== undefined) bounded(rule.priority, 0, 9, "priority");
@@ -138,7 +153,14 @@ export function classify(tag, show, config) {
     parameters,
     group,
     protected: protectedModel,
-    pinned: protectedModel || Boolean(override.pinned),
+    pinned: protectedModel,
+    displayName: override.displayName?.trim() || tag.name.split(":")[0].replace(/[-_]+/g, " "),
+    purpose: override.purpose?.trim() || "",
+    parameterSize: tag.details?.parameter_size,
+    quantization: tag.details?.quantization_level,
+    contextLength: n("context_length") || undefined,
+    weight: show.weight || undefined,
+    parent: tag.details?.parent_model || show.parent || undefined,
     priority: override.priority ?? 4,
     capabilities,
     width: n("embedding_length"),

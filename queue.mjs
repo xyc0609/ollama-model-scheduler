@@ -29,7 +29,7 @@ export function modelQueue() {
       });
   }
   return {
-    status: () => ({ active: active?.model ?? null, waiting: waiting.length }),
+    status: () => ({ active: active?.model ?? null, waiting: waiting.length, pending: waiting.map((job) => job.model) }),
     submit(model, priority, timeout, signal, run) {
       if (waiting.length >= 32) throw new PolicyError(429, "Model queue full");
       signal.throwIfAborted();

@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { settingsStore } from "../control.mjs";
 import { defaults, classify, admit, GiB, validate } from "../policy.mjs";
 import { modelQueue } from "../queue.mjs";
 
@@ -71,4 +75,25 @@ test("a cancelled queued job releases its place immediately", async () => {
   assert.equal(lane.status().waiting, 0);
   release();
   await active;
+});
+
+test("0.x settings migrate atomically, preserve per-tag edits and keep a byte-identical backup", t => {
+  const dir = mkdtempSync(join(tmpdir(), "ors-migration-"));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const old = {...defaults(), autocomplete: "dedicated:7b", idleSeconds:300,
+    reserveGiB:12, models:{"alias:latest":{group:"llm",priority:8,pinned:true}}};
+  delete old.workMode;
+  const bytes=JSON.stringify(old);
+  writeFileSync(join(dir,"settings.json"),bytes);
+  const cfg=settingsStore(dir).get();
+  assert.equal(cfg.workMode,"balanced");
+  assert.equal(cfg.idleSeconds,900);
+  assert.equal(cfg.autocomplete,old.autocomplete);
+  assert.equal(cfg.reserveGiB,12);
+  assert.deepEqual(cfg.models,old.models);
+  const backups=readdirSync(dir).filter(name=>name.endsWith(".bak"));
+  assert.equal(backups.length,1);
+  assert.equal(readFileSync(join(dir,backups[0]),"utf8"),bytes);
+  assert.deepEqual(settingsStore(dir).get(),cfg);
+  assert.equal(defaults().autocomplete,"");
 });
