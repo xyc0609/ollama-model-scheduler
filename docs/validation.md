@@ -1,5 +1,19 @@
 # Apple Silicon validation
 
+## 2.0.1 verification
+
+Test host was an Apple Silicon Mac on macOS 27.2.1 with Ollama 0.40.21. The following results apply to the local 2.0.1 build.
+
+- All 16 Node regression tests passed. The macOS app built successfully, and the installed app and DMG copy passed local signature verification. The build uses an ad-hoc signature.
+- Real native and OpenAI-compatible requests exercised the shared lane. Ollama confirmed the previous main model had unloaded before the next main model loaded. The configured code completion runner stayed loaded throughout.
+- System memory usage was 30.4 GB with completion only, 55.7 GB with the first main model, 63.3 GB after switching, and 27.5 GB after releasing the main model. Samples include other processes and system activity. The dashboard measures app, wired and compressed memory from public macOS statistics. Activity Monitor reported a different value in a spot check.
+- Tested loopback activation, manual start and stop, and login job bootstrap. Association edits and repeat configuration kept both job PIDs, job file checksums and helper inodes in the isolated test profile. The installed upgrade preserved the startup mode, associations, settings and backend PID.
+- Inspected the four pages at two window sizes in Chinese light and English dark appearances. Checked quick navigation, model and activity disclosure, clear confirmation, mode descriptions and the reduced-motion path. Simulated warning and critical pressure to inspect the yellow and red display states.
+
+Physical memory-pressure stress, a reboot with this build, fresh OpenCode and VS Code end-to-end runs, and long-term notification observation were outside this check.
+
+## 0.x validation
+
 7 December 2026. Apple M4 Max, 128 GiB unified memory, macOS 27.2.1, Ollama 0.40.21 and Node 26.13.1. This is a local release candidate. All timings below are measurements from this host. The candidate was subsequently hardened for a completion-context change during initialization and for draining active requests before service handover. The table describes the measured core revision; final-package checks are recorded separately.
 
 ## Single-backend comparison

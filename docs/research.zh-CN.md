@@ -1,5 +1,20 @@
 # 开源方案调研与选型
 
+## 2.0 的 macOS 实现选型
+
+2026 年 12 月 8 日从 GitHub 仓库 API 核实下列项目均未归档，许可证均为 MIT。最近推送反映仓库活动，不能代替安全审计。
+
+| 项目 | 最近推送 | 优势、局限与采用方式 |
+|---|---|---|
+| [Ollama](https://github.com/ollama/ollama) | 2026-12-08 | 复用机器上已有的原生 API、runner 和真实驻留清单。不同版本对兼容 API 的参数支持可能不同，使用本机版本实测。 |
+| [LaunchAtLogin-Modern](https://github.com/sindresorhus/LaunchAtLogin-Modern) | 2024-01-11 | 简洁地封装 macOS 13+ 登录项，适合启动应用本体。本项目另需保留监听端口、排空任务与恢复原服务，继续使用既有 launchd 安装器。 |
+| [Stats](https://github.com/exelban/stats) | 2026-12-07 | 可参考成熟的 macOS 资源监控界面，完整菜单栏监控包含本项目无需使用的采样和模块。采用系统内存压力读数及按需内存统计。 |
+| [Settings](https://github.com/sindresorhus/Settings) | 2025-11-10 | 提供原生设置窗与 SwiftUI 支持，适合多面板独立设置窗口。本项目保留四页导航，直接使用系统表单、折叠项和确认对话框。 |
+
+2.0 采用系统 SwiftUI、AppKit、launchd、原有 Node 内置模块及独立安装的 Ollama。候选包均未加入依赖，也未复制其源码。监听器用系统应用列表变更通知，可覆盖后台型应用。参考 [Apple 的应用生命周期说明](https://developer.apple.com/documentation/appkit/nsworkspace/didlaunchapplicationnotification)、[socket activation](https://developer.apple.com/documentation/xpc/launch_activate_socket) 及 [macOS HIG](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos)。
+
+## 早期调度方案对比
+
 2026 年 12 月 7 日核对仓库、许可证及发布记录。下表的最近推送与发行版取自 GitHub 仓库及 Releases API，四个仓库均未标记归档。只有 Ollama 原生服务和 Model Queue Proxy 参加了本机性能对照。
 
 | 项目 | 维护情况与许可证 | 可复用能力与适用范围 |

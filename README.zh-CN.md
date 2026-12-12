@@ -1,22 +1,39 @@
-# Ollama Model Scheduler
+# Ollama Residency Scheduler 2.0.1
 
 [English](README.md)
 
-面向 Apple Silicon Mac 的本地 Ollama 模型驻留管理器。默认一个槽位保护代码补全，另一个槽位供大模型切换或 Embedding 临时使用。关闭管理器窗口后，后台服务继续工作。
+让本机的 AI 助手、代码补全和向量检索共用一套模型服务。可以自行选择 AI 保持就绪的时间，以及什么时候启动服务。沿用原有本机地址的客户端可以继续使用。
 
-![macOS 管理界面](docs/dashboard-macos.png)
+![中文浅色首页，显示已用内存比例及主模型和补全模型的状态](docs/home-zh.png)
 
-## 安装
+## 开始使用
 
-1. 准备位于「应用程序」中的 Ollama.app，以及 Node.js 22 或更高版本。管理器可发现 Homebrew 常用路径、/usr/local/bin 和启动环境 PATH 内的 Node。安装包内含原生界面和调度服务脚本。
-2. v0.1.0-rc.1 安装包内的应用仍显示为 **Ollama Residency Scheduler.app**。打开 arm64 DMG，将 App 拖入「应用程序」。先结束客户端正在进行的推理，在「设置」检查代理与后端端口，再选「启用并随登录启动」。默认客户端使用 `http://127.0.0.1:11434`。在默认端口上，安装器识别并暂时停用 Ollama 官方的 Squirrel 后台登录任务。自行配置的其他 Ollama 启动项需要单独关闭，以免争用端口。
-3. 在「模型」选择受保护的小型补全模型。默认选择 `qwen2.5-coder:7b-base`。可调整分组、优先级、常驻规则，以及手动加载或释放模型。新模型在下次请求或刷新模型列表时识别。
-4. 在「活动」查看内存检查、请求派发、切换和异常。菜单栏可查看当前驻留与可用内存。中文、英文和浅深色模式在「设置」切换。
+1. 在 Apple 芯片 Mac 上准备 macOS 14 或以上版本，把 Ollama.app 装到“应用程序”，安装 Node.js 22 或以上版本，并在 Ollama 中准备至少一个模型。安装包包含管理器和服务组件。Node、Ollama 和模型权重需单独安装。
+2. 打开 arm64 安装镜像，将 **Ollama Residency Scheduler.app** 拖到“应用程序”。打开软件的“设置”，选择启动方式，在现有客户端空闲时点“启用 AI 服务”。已注册旧版后台服务的用户可在窗口内更新服务。
+3. 建议从**平衡模式**开始。在“模型”中展开一行，即可编辑显示名称、用途和分类。希望代码补全随时可用时，在符合条件的本地模型编辑页勾选常驻代码补全。新安装由用户指定模型。
+4. 打开常用 AI 软件即可使用。首页分别显示主模型和补全模型，用十进制 GB 显示整机内存，并列出等待任务。“运行记录”可以筛选类型、搜索模型或展开详情。关闭管理器窗口后，后台继续处理任务。
 
-## 停用与恢复
+| 工作模式 | 主模型完成最后一个任务后的行为 |
+|---|---|
+| 节能 | 空闲 3 分钟后释放 |
+| 平衡 | 空闲 15 分钟后释放 |
+| 性能 | 持续就绪，切换模型或内存紧张时释放 |
 
-先选择「停用并恢复原服务」，再移除 App。安装器会核对旧服务的归属，保存原 LaunchAgent 并在停用时恢复。遇到未知的端口占用或已被修改的服务定义时会报告冲突。安装器会重新启用由它暂时停用的官方后台任务。自行关闭的其他启动项可在恢复原服务后重新开启。备份和运行记录保留在用户的 `~/Library/Application Support/Ollama Residency Manager/` 下。
+启动方式可以与任意工作模式组合。**随登录启动**会在登录后启动服务，无需打开窗口。**手动启动**可在设置中开始或停止。**按需自动启动**支持选择本机应用，也支持本地 API 唤醒。此时 launchd 保留本机端口，原生轻量监听组件接收应用列表变更。全部关联应用退出且任务结束后，通常在 60 至 90 秒内释放托管模型并停止调度进程。监听组件继续等待下一次启动，独立运行的 Ollama 服务保留自己的生命周期。
 
-当前为预览候选版，使用 ad-hoc 签名，尚未通过 Apple 公证。macOS 首次打开时可能需要在“隐私与安全性”中明确允许。支持范围及实测记录见 [验收报告](docs/validation.md)。[架构与配置](docs/architecture.md) · [API 兼容性](docs/compatibility.md) · [版本记录](CHANGELOG.md)
+## 安装与恢复
 
-[开源方案与许可证调研](docs/research.zh-CN.md)
+默认代理端口为 **11434**，后端端口为 **11435**，仅监听本机 IPv4 回环地址。安装时检查已有服务归属，遇到未知端口占用会提示。设置的“高级设置”可以检查端口和分类限制。“停用并恢复原 Ollama 服务”会先要求确认，再恢复安装时记录的服务。“释放内存”保留磁盘上的模型文件。
+
+本机 arm64 构建使用 ad-hoc 签名。Developer ID 签名和 Apple 公证需要发行身份。首次打开按 macOS 正常提示操作。已公开的安装包可在 [GitHub Releases](https://github.com/xyc0609/ollama-model-scheduler/releases) 查看。
+
+## 构建与验收
+
+在配有 Apple 命令行工具和 Node.js 22 或以上版本的 Apple 芯片 Mac 上执行以下命令。
+
+```sh
+node --test scheduler.test.mjs tests/policy.test.mjs
+bash scripts/build-macos.sh
+```
+
+应用和 DMG 位于项目的 `dist/`。实机测试和验收范围见 [2.0.1 验收记录](docs/validation.md#201-verification)。另见[架构说明](docs/architecture.md)、[客户端兼容性](docs/compatibility.md)、[开源选型](docs/research.zh-CN.md)和[版本记录](CHANGELOG.md)。项目使用 MIT 许可证。

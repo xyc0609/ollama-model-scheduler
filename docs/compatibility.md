@@ -1,5 +1,7 @@
 # API and client compatibility
 
+The table below records 0.x client qualification. See the [2.0.1 verification](validation.md#201-verification) for current checks.
+
 Test host: Apple M4 Max, 128 GiB, Ollama 0.40.21. Inference clients use the same IPv4 loopback base URL as native Ollama. The OpenAI base path is `/v1`. Passing through fields does not add backend capabilities. Clients using IPv6 localhost must also be able to reach IPv4 loopback.
 
 | Client or route | Evidence on this host |
@@ -14,6 +16,6 @@ Test host: Apple M4 Max, 128 GiB, Ollama 0.40.21. Inference clients use the same
 | Native / OpenAI embeddings | Transient occupancy and release verified. |
 | Responses, legacy embeddings, rerank and Messages | The listed routes enter scheduling and forward to the local backend. End-to-end support depends on the particular Ollama version and model; this candidate has no client qualification for these routes. |
 
-The gateway forwards JSON fields including `tools`, `tool_choice`, `think`, `reasoning_effort`, `options.num_ctx`, `stream` and input data. Scheduling owns `keep_alive` for the selected completion model and transient embeddings. For other models an explicit native residency duration takes precedence over the configured default. Streams are forwarded incrementally. Client disconnects abort the upstream request. Unknown inference POST routes return 501 pending classification. Management data and CLI inventory pass through. The private administration socket is separate from these client APIs.
+The gateway forwards JSON fields including `tools`, `tool_choice`, `think`, `reasoning_effort`, `options.num_ctx`, `stream` and input data. In 2.0 scheduling owns inference `keep_alive` for all managed models. An explicit empty native unload request still releases a non-protected model. Streams are forwarded incrementally. Client disconnects abort the upstream request. Unknown inference POST routes return 501 pending classification. Management data and CLI inventory pass through. The private administration socket is separate from these client APIs.
 
 Effective resident size and context come from `/api/ps`. Disk size, virtual context capacity, RSS and Metal memory describe different things. Estimates depend on available metadata, quantization, context, runner and system load. Direct backend requests and other software that starts a second Ollama service fall outside the gateway's controls.

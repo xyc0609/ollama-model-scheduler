@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.1
+
+- Report used, available and total system memory in decimal GB. The Home gauge shows used memory and follows the macOS pressure level.
+- Add model search and loaded-first ordering, contextual Settings descriptions and a larger Activity timeline with event icons. Native transitions respect Reduce Motion.
+- Reuse stable launchd helper paths. Updates to associated apps reach the existing observer without re-registering the gateway.
+- 首页统一显示十进制 GB，并用已用内存计算进度条。模型支持搜索和已加载优先，设置按当前选项更新说明。关联应用列表更新复用已运行的后台组件。
+
+## 2.0.0
+
+- Add Eco (3 minutes), Balanced (15 minutes) and Performance residency policies. Inference uses the chosen policy across native and OpenAI clients. A selected completion runner stays available and temporary embeddings share the main slot.
+- Add independent manual, login and on-demand startup, native application observation, loopback socket activation, safe draining and idle shutdown.
+- Redesign Home, Models, Settings and Activity in Chinese and English. Add editable labels, model weight relationships, runtime memory, local-time request groups and confirmed recovery actions.
+- Back up and migrate legacy settings. Preserve the application identifier, loopback endpoints, existing icon and reversible installer.
+- 新增三种驻留模式及可自由组合的启动方式，支持关联应用唤醒、排队保护与空闲停止。重做四个原生页面，增加易读模型名称、共享权重信息、运行记录筛选与恢复确认。
+
 ## 0.1.0-rc.1
 
 - Added local model classification, configurable groups, a protected completion lane, memory admission, request priorities, wait timeouts and bounded activity logs.
