@@ -4,122 +4,274 @@ import UniformTypeIdentifiers
 import UserNotifications
 
 struct Dashboard: View {
-  @EnvironmentObject var app: Manager
+  @EnvironmentObject private var app: Manager
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var en: Bool
-  var service: (String, Color) {
+
+  private var service: (label: String, color: Color) {
     if app.starting { return (en ? "Starting AI service" : "正在启动 AI 服务", .orange) }
-    guard let s = app.status else {
+    guard let status = app.status else {
       if app.installed && app.startup.mode == "login" { return (en ? "Service needs attention" : "服务需要处理", .red) }
       return (en ? "AI service is stopped" : "AI 服务暂未启动", .secondary)
     }
-    if s.phases?.values.contains("loading") == true { return (en ? "Loading a model" : "正在加载模型", .orange) }
-    if s.queue.active != nil || s.autocompleteQueue.active != nil || (s.activeRequests ?? 0) > 0 {
+    if status.phases?.values.contains("loading") == true {
+      return (en ? "Loading a model" : "正在加载模型", .orange)
+    }
+    if status.startupProblem != nil || status.residencyFresh == false {
+      return (en ? "Service needs attention" : "服务需要处理", .orange)
+    }
+    if status.queue.active != nil || status.autocompleteQueue.active != nil || (status.activeRequests ?? 0) > 0 {
       return (en ? "AI is working" : "AI 正在工作", .green)
     }
-    if s.residencyFresh == false || s.startupProblem != nil { return (en ? "Service needs attention" : "服务需要处理", .orange) }
     return (en ? "AI service is ready" : "AI 服务运行正常", .green)
   }
+
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 14) {
-        Label(service.0, systemImage: "circle.fill").font(.title2.weight(.semibold)).foregroundStyle(service.1)
-        if let memory = app.status?.memory ?? app.localMemory {
-          GroupBox(en ? "Memory" : "内存") {
-            VStack(alignment: .leading, spacing: 8) {
-              HStack { Text(en ? "Available memory" : "可用内存"); Spacer()
-                Text(gib(memory.available) + " / " + gib(memory.total)).monospacedDigit().fontWeight(.medium) }
-              ProgressView(value: min(1, max(0, memory.available / max(1,memory.total))))
-                .accessibilityLabel(en ? "Available memory" : "可用内存比例")
-              LabeledContent(en ? "Memory pressure" : "内存压力", value: localized(memory.pressure, en))
-              Text(memory.pressure == "normal" ? (en ? "There is enough memory to use AI." : "内存充足，可以正常使用 AI。") :
-                (en ? "Memory is tight. Idle AI models can be released." : "内存紧张，服务会释放空闲的主模型。")).foregroundStyle(.secondary)
-            }.padding(6)
+      VStack(alignment: .leading, spacing: 18) {
+        Label(service.label, systemImage: "circle.fill")
+          .font(.title2.weight(.semibold))
+          .foregroundStyle(service.color)
+          .contentTransition(reduceMotion ? .identity : .opacity)
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: service.label)
+        if let memory = app.displayMemory { MemoryCard(memory: memory, en: en) }
+        if let status = app.status {
+          let selected = status.settings.autocomplete
+          let completionID = app.modelID(selected)
+          let activeNames = (status.phases ?? [:]).keys.sorted()
+          let occupied = status.residencyFresh == false ? [] : status.residents.map(\.name)
+          let main = occupied.filter { app.modelID($0) != completionID } +
+            activeNames.filter { id in
+              id != completionID && !occupied.contains { app.modelID($0) == id }
+            }.map { id in app.models.first { app.modelID($0.name) == id }?.name ?? id }
+          ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 12) { mainCard(main); completionCard(selected) }
+            VStack(alignment: .leading, spacing: 10) { mainCard(main); completionCard(selected) }
           }
+          if status.residencyFresh == false {
+            Text(en ? "Waiting for a fresh model reading from Ollama." : "正在等待 Ollama 返回最新的模型状态。")
+              .foregroundStyle(.secondary)
+          }
+          let waiting = status.queue.waiting + status.autocompleteQueue.waiting
+          Label(waiting == 0 ? (en ? "No waiting tasks" : "暂无等待任务") :
+              (en ? "Waiting tasks · \(waiting)" : "等待任务 · \(waiting)"),
+            systemImage: "clock")
+            .foregroundStyle(.secondary)
+        } else {
+          Text(en ? "Manage service startup in Settings." : "可在设置中管理服务启动。").foregroundStyle(.secondary)
         }
-        if let s = app.status {
-          if s.startupProblem != nil {
-            Text(en ? "Check that the selected completion model is installed and enough memory is free." : "请检查指定的代码补全模型是否已安装，以及可用内存是否充足。").foregroundStyle(.orange)
-          }
-          GroupBox(en ? "Current AI models" : "当前 AI 模型") {
-            VStack(alignment: .leading, spacing: 10) {
-              if s.residencyFresh == false {
-                Text(en ? "Waiting for Ollama. Showing the last reading." : "正在等待 Ollama，以下为上次读取的状态。").foregroundStyle(.orange)
-              } else if !s.residents.contains(where: { $0.name != s.settings.autocomplete }) {
-                Text(en ? "The main AI model will load when needed." : "主 AI 模型暂未加载，需要使用时将自动加载。").foregroundStyle(.secondary)
-              }
-              ForEach(s.residents) { r in
-                let m = app.models.first { $0.name == r.name }
-                LabeledContent {
-                  Text(r.name == s.settings.autocomplete && app.modelState(r.name) == "ready"
-                    ? (en ? "Kept ready" : "保持就绪") : localized(app.modelState(r.name), en))
-                } label: {
-                  Text(m?.displayName ?? r.name)
-                  Text((m?.purpose?.nonempty ?? localized(m?.group ?? "llm", en)) + " · " + gib(r.size)).font(.caption)
-                }
-              }
-            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-          }
-          LabeledContent(en ? "Waiting tasks" : "等待处理的任务", value: String(s.queue.waiting + s.autocompleteQueue.waiting))
-        } else { Text(en ? "Open Settings to manage when your AI service starts." : "可以在设置中启动 AI 服务或选择启动方式。").foregroundStyle(.secondary) }
         Divider()
-        HStack(alignment: .top, spacing: 36) {
-          VStack(alignment: .leading) { Text(en ? "Work mode" : "工作模式").font(.caption).foregroundStyle(.secondary); Text(localized(app.config.workMode ?? "balanced", en)) }
-          VStack(alignment: .leading) { Text(en ? "Startup" : "启动方式").font(.caption).foregroundStyle(.secondary); Text(localized(app.startup.mode, en)) }
+        HStack(alignment: .top, spacing: 30) {
+          setting(en ? "Work mode" : "工作模式", localized(app.config.workMode ?? "balanced", en))
+          setting(en ? "Startup" : "启动方式", localized(app.startup.mode, en))
         }
       }.padding(2)
+    }
+  }
+
+  private func setting(_ label: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(label).font(.callout).foregroundStyle(.secondary)
+      Text(value).fontWeight(.medium)
+    }
+  }
+  private func mainCard(_ names: [String]) -> some View {
+    GroupBox(en ? "Main AI model" : "主 AI 模型") {
+      VStack(alignment: .leading, spacing: 10) {
+        if names.isEmpty {
+          Text(app.status?.residencyFresh == false ? localized("unknown", en) :
+            (en ? "No main model loaded" : "暂无主模型驻留")).foregroundStyle(.secondary)
+        }
+        ForEach(names, id: \.self) { modelSummary($0) }
+      }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+  private func completionCard(_ name: String) -> some View {
+    GroupBox(en ? "Code completion model" : "代码自动补全模型") {
+      Group {
+        if name.isEmpty { Text(en ? "No model selected" : "尚未指定补全模型").foregroundStyle(.secondary) }
+        else { modelSummary(name) }
+      }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+  private func modelSummary(_ name: String) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(app.title(for: name)).font(.headline)
+      HStack(spacing: 10) {
+        ModelBadge(state: app.modelState(name), en: en)
+        if let resident = app.resident(name) {
+          Text(gigabytes(resident.size)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+        }
+      }
+    }
+  }
+}
+
+struct MemoryCard: View {
+  let memory: DisplayMemory
+  var en: Bool
+  @Environment(\.locale) private var locale
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var pressureColor: Color {
+    switch memory.pressure {
+    case "normal": .green
+    case "warning": .yellow
+    case "critical": .red
+    default: .secondary
+    }
+  }
+  var body: some View {
+    GroupBox {
+      VStack(alignment: .leading, spacing: 14) {
+        let percent = memory.fraction.formatted(.percent.precision(.fractionLength(1)).locale(locale))
+        HStack(spacing: 12) {
+          GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+              Capsule().fill(.primary.opacity(0.1))
+              Capsule().fill(pressureColor).frame(width: max(0, geometry.size.width * memory.fraction))
+            }
+          }.frame(height: 12)
+          Text(percent).font(.title2.weight(.semibold).monospacedDigit()).fixedSize()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(en ? "Memory usage" : "内存占用")
+        .accessibilityValue(percent)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: memory)
+        HStack(alignment: .top, spacing: 14) {
+          metric(en ? "Used" : "已用内存", memory.used)
+          metric(en ? "Available" : "可用内存", memory.available)
+          metric(en ? "Total" : "总内存", memory.total)
+        }
+      }.padding(.horizontal, 8).padding(.vertical, 10)
+    } label: {
+      HStack {
+        Text(en ? "Memory usage" : "内存占用").font(.headline)
+        Spacer()
+        Label(memory.pressure.map { localized($0, en) } ?? localized("unknown", en),
+              systemImage: "circle.fill")
+          .labelStyle(PressureLabelStyle(color: pressureColor))
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .accessibilityLabel(en ? "Memory pressure" : "内存压力")
+          .accessibilityValue(memory.pressure.map { localized($0, en) } ?? localized("unknown", en))
+      }
+    }
+    .help(en ? "1 GB = 1,000,000,000 bytes. Used memory includes app, wired and compressed memory." :
+      "1 GB = 10 亿字节。内存占用计入应用、有线与压缩内存。")
+  }
+  private func metric(_ label: String, _ bytes: Double) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(label).font(.callout).foregroundStyle(.secondary)
+      Text(gigabytes(bytes, locale: locale)).font(.title3.weight(.semibold).monospacedDigit())
+    }.frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+private struct PressureLabelStyle: LabelStyle {
+  let color: Color
+  func makeBody(configuration: Configuration) -> some View {
+    HStack(spacing: 5) {
+      configuration.icon.font(.system(size: 8)).foregroundStyle(color)
+      configuration.title
     }
   }
 }
 
 struct Models: View {
-  @EnvironmentObject var app: Manager
+  @EnvironmentObject private var app: Manager
+  @Environment(\.locale) private var locale
   var en: Bool
   @State private var editing: Model?
-  var body: some View {
-    List {
-      if app.models.isEmpty { Text(en ? "Start the service to discover your installed models." : "启动服务后即可查看本机已安装的模型。") }
-      ForEach([false, true], id: \.self) { auxiliary in
-        let rows = app.models.filter { ["embedding", "autocomplete"].contains($0.group) == auxiliary }
-        if !rows.isEmpty {
-          Section(auxiliary ? (en ? "Supporting models" : "辅助模型") : (en ? "Main AI models" : "主 AI 模型")) {
-            ForEach(rows) { m in
-              DisclosureGroup {
-                VStack(alignment: .leading, spacing: 6) {
-                  LabeledContent("Ollama", value: m.name)
-                  LabeledContent(en ? "Parameters / quantization" : "参数规模 / 量化精度", value: (m.parameterSize ?? "—") + " / " + (m.quantization ?? "—"))
-                  LabeledContent(en ? "Model file" : "模型文件", value: gib(m.bytes))
-                  LabeledContent(en ? "Runtime memory" : "实际运行内存", value: app.status?.residents.first(where: { $0.name == m.name }).map { gib($0.size) } ?? "—")
-                  LabeledContent(en ? "Running context" : "运行上下文", value: app.status?.residents.first(where: { $0.name == m.name })?.context_length.map(String.init) ?? "—")
-                  LabeledContent(en ? "Maximum context" : "最大上下文", value: m.contextLength.map(String.init) ?? "—")
-                  LabeledContent(en ? "Capabilities" : "支持能力", value: m.capabilities.joined(separator: ", "))
-                  LabeledContent(en ? "Classification" : "模型分类", value: localized(m.group, en))
-                  LabeledContent(en ? "Residency" : "驻留配置", value: m.pinned ? (en ? "Kept ready" : "保持就绪") : localized(app.config.workMode ?? "balanced", en))
-                  LabeledContent(en ? "Shared weights" : "共享权重", value: m.aliases?.joined(separator: ", ").nonempty ?? "—")
-                  HStack {
-                    Button(en ? "Edit model" : "编辑模型") { editing = m }
+  @State private var search = ""
 
-                  }
-                }.font(.callout).textSelection(.enabled).padding(.vertical, 6)
-              } label: {
-                HStack {
-                  VStack(alignment: .leading, spacing: 4) {
-                    Text(m.displayName ?? m.name).font(.headline)
-                    Text((m.purpose?.nonempty ?? localized(m.group, en)) + " · " + gib(m.bytes)).font(.caption).foregroundStyle(.secondary)
-                  }
-                  Spacer()
-                  if m.pinned { Label(en ? "Kept ready" : "常驻", systemImage: "pin").font(.caption) }
-                  Text(localized(app.modelState(m.name), en)).font(.callout).foregroundStyle(.secondary)
-                    let warm = app.status?.residents.contains { $0.name == m.name } ?? false
-                    Button(warm ? (en ? "Release memory" : "释放内存") : (en ? "Load model" : "加载模型")) { app.change(m, warm ? "unload" : "load") }
-                      .disabled(app.working || app.status == nil || (warm && m.pinned))
-                }.padding(.vertical, 4)
+  private var matches: [Model] {
+    let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+    return app.models.filter { model in
+      query.isEmpty || [model.name, app.title(for: model.name)].contains { $0.localizedCaseInsensitiveContains(query) }
+    }.sorted { lhs, rhs in
+      let left = app.resident(lhs.name) != nil, right = app.resident(rhs.name) != nil
+      return left != right ? left : lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+    }
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      searchField(en ? "Search models" : "搜索模型", text: $search)
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          if matches.isEmpty {
+            Text(app.models.isEmpty ? (en ? "No model list available" : "暂未获得模型列表") :
+              (en ? "No matching models" : "暂无匹配的模型"))
+              .foregroundStyle(.secondary).padding(.vertical, 18)
+          }
+          ForEach([false, true], id: \.self) { auxiliary in
+            let models = matches.filter { ["embedding", "autocomplete"].contains($0.group) == auxiliary }
+            if !models.isEmpty {
+              Text(auxiliary ? (en ? "Supporting models" : "辅助模型") : (en ? "Main AI models" : "主 AI 模型"))
+                .font(.headline).padding(.top, 12).padding(.bottom, 5).accessibilityAddTraits(.isHeader)
+              ForEach(models) { model in
+                row(model)
+                Divider()
               }
             }
           }
-        }
-      }
-    }.listStyle(.inset).sheet(item: $editing) { ModelEditor(model: $0, settings: app.config, en: en) }
+        }.padding(.trailing, 8)
+      }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .sheet(item: $editing) { ModelEditor(model: $0, settings: app.config, en: en) }
   }
+
+  private func row(_ model: Model) -> some View {
+    let resident = app.resident(model.name)
+    let state = app.modelState(model.name)
+    return DetailRow(en ? "Show or hide model details" : "展开或收起模型详情") {
+      let canUse = app.status != nil && app.status?.residencyFresh != false && !app.working &&
+        !["loading", "releasing", "waiting", "active"].contains(state) && !(resident != nil && model.pinned)
+      Button(resident == nil ? (en ? "Load" : "加载模型") : (en ? "Release memory" : "释放内存")) {
+        app.change(model, resident == nil ? "load" : "unload")
+      }.disabled(!canUse)
+    } summary: {
+      VStack(alignment: .leading, spacing: 5) {
+        Text(app.title(for: model.name)).font(.system(size: 16, weight: .semibold)).lineLimit(2)
+        Text((en ? "File " : "文件 ") + gigabytes(model.bytes, locale: locale))
+          .font(.callout).foregroundStyle(.secondary)
+        if let resident {
+          Text((en ? "In memory " : "运行内存 ") + gigabytes(resident.size, locale: locale))
+            .font(.callout).foregroundStyle(.secondary)
+        }
+      }.padding(.vertical, 5).frame(minHeight: 56, alignment: .leading)
+      Spacer(minLength: 4)
+      ModelBadge(state: state, en: en)
+    } details: {
+      VStack(alignment: .leading, spacing: 7) {
+        LabeledContent(en ? "Model ID" : "模型 ID", value: model.name)
+        LabeledContent(en ? "Purpose" : "用途", value: model.purpose?.nonempty ?? localized(model.group, en))
+        LabeledContent(en ? "Parameters / quantization" : "参数规模 / 量化精度", value: (model.parameterSize?.nonempty ?? "—") + " / " + (model.quantization?.nonempty ?? "—"))
+        LabeledContent(en ? "Model file" : "模型文件", value: gigabytes(model.bytes, locale: locale))
+        LabeledContent(en ? "Runtime memory" : "实际运行内存", value: resident.map { gigabytes($0.size, locale: locale) } ?? "—")
+        LabeledContent(en ? "Running context" : "运行上下文", value: resident?.context_length.map(String.init) ?? "—")
+        LabeledContent(en ? "Maximum context" : "最大上下文", value: model.contextLength.map(String.init) ?? "—")
+        LabeledContent(en ? "Capabilities" : "支持能力", value: model.capabilities.joined(separator: ", "))
+        LabeledContent(en ? "Classification" : "模型分类", value: localized(model.group, en))
+        LabeledContent(en ? "Residency" : "驻留配置", value: model.pinned ? (en ? "Dedicated completion" : "常驻补全") : localized(app.config.workMode ?? "balanced", en))
+        LabeledContent(en ? "Shared weights" : "共享权重", value: model.aliases?.joined(separator: ", ").nonempty ?? "—")
+        Button(en ? "Edit model" : "编辑模型") { editing = model }
+      }.font(.callout).textSelection(.enabled)
+    }
+  }
+}
+
+private func searchField(_ label: String, text: Binding<String>) -> some View {
+  HStack(spacing: 7) {
+    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+    TextField(label, text: text).textFieldStyle(.plain)
+    if !text.wrappedValue.isEmpty {
+      Button { text.wrappedValue = "" } label: { Image(systemName: "xmark.circle.fill") }
+        .buttonStyle(.borderless).foregroundStyle(.secondary)
+        .accessibilityLabel(Text(label + " ×"))
+    }
+  }.padding(9)
+    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
 }
 struct ModelEditor: View {
   @EnvironmentObject var app: Manager
@@ -128,7 +280,7 @@ struct ModelEditor: View {
   @State var settings: Settings
   var en: Bool
   var body: some View {
-    let id = model.name.lowercased()
+    let id = app.modelID(model.name)
     let rule = Binding<Rule>(get: { settings.models[id] ?? Rule() }, set: { settings.models[id] = $0 })
     Form {
       Text(model.name).font(.headline)
@@ -140,7 +292,7 @@ struct ModelEditor: View {
       }
       Stepper((en ? "Queue priority · " : "排队优先级 · ") + String(rule.wrappedValue.priority ?? 4),
         value: Binding(get: { rule.wrappedValue.priority ?? 4 }, set: { rule.wrappedValue.priority = $0 }), in: 0...9)
-      if model.capabilities.contains("completion") && model.bytes <= 12 * 1_073_741_824 && (model.parameters ?? 0) > 0 && (model.parameters ?? 0) <= 14e9 {
+      if model.capabilities.contains("completion") && model.bytes <= 12 * gibibyte && (model.parameters ?? 0) > 0 && (model.parameters ?? 0) <= 14e9 {
         Toggle(en ? "Keep ready for code completion" : "设为常驻代码补全模型", isOn: Binding(get: { settings.autocomplete == model.name }, set: { on in
           settings.autocomplete = on ? model.name : ""
           if on { rule.wrappedValue.group = "autocomplete"; settings.groups["autocomplete"] = 1 }
@@ -164,6 +316,44 @@ struct Preferences: View {
   @State private var advanced = false
   @State private var config = Settings()
   @State private var newGroup = ""
+  @Environment(\.locale) private var locale
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Namespace private var modeSelection
+
+  private var workMode: String { app.pendingMode ?? app.config.workMode ?? "balanced" }
+  private var startMode: String { app.pendingStartup ?? app.startup.mode }
+  private var reserveGB: Binding<Double> {
+    Binding(get: { decimalGB(Double(config.reserveGiB) * gibibyte) }, set: {
+      if $0.isFinite {
+        config.reserveGiB = Int(min(2048, max(1, ($0 * 1_000_000_000 / gibibyte).rounded())))
+      }
+    })
+  }
+  private func modeDescription(_ mode: String) -> String {
+    switch mode {
+    case "eco": en ? "Release the main model after 3 idle minutes. Suits occasional AI use." : "主模型空闲 3 分钟后自动释放内存，适合低频使用 AI 的场景。"
+    case "performance": en ? "Keep the main model loaded while memory allows. Release it for a model switch or under memory pressure." : "内存充足时持续保留主模型，切换模型或内存紧张时自动释放。"
+    default: en ? "Release the main model after 15 idle minutes. Suits everyday use." : "主模型空闲 15 分钟后自动释放内存，适合日常使用。"
+    }
+  }
+  private func startupDescription(_ mode: String) -> String {
+    switch mode {
+    case "demand": en ? "An associated app or local API request wakes the service. When apps and tasks are idle, the service sleeps." :
+      "关联应用打开或收到本机 API 请求时启动。关联应用退出、任务空闲后，服务自动停止。"
+    case "login": en ? "Start the background service when you log in to macOS." : "登录 macOS 时自动启动后台服务。"
+    default: en ? "Use the buttons below to start or stop the service." : "通过下方的按钮手动启动或停止服务。"
+    }
+  }
+  private func changingDescription(_ value: String) -> some View {
+    Text(value)
+      .font(.body)
+      .foregroundStyle(.secondary)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(minHeight: 43, alignment: .topLeading)
+      .contentTransition(reduceMotion ? .identity : .opacity)
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: value)
+  }
+
   func addApp() {
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [.applicationBundle]
@@ -176,17 +366,41 @@ struct Preferences: View {
   var body: some View {
     Form {
       Section(en ? "AI work mode" : "AI 工作模式") {
-        Picker(en ? "Work mode" : "工作模式", selection: Binding(get: { app.config.workMode ?? "balanced" }, set: { value in
-          var s = app.config; s.workMode = value; app.save(s)
-        })) {
-          ForEach(["eco","balanced","performance"], id: \.self) { Text(localized($0,en)).tag($0) }
-        }.pickerStyle(.segmented)
-        Text(en ? "Eco frees idle memory after 3 min. Balanced (recommended) keeps AI ready for 15 min. Performance keeps it ready until a switch or memory pressure." : "节能模式在空闲 3 分钟后释放内存。推荐的平衡模式保留 15 分钟。性能模式持续保持就绪，直到切换模型或内存紧张。").font(.callout).foregroundStyle(.secondary)
+        HStack(spacing: 3) {
+          ForEach(["eco", "balanced", "performance"], id: \.self) { mode in
+            Button {
+              guard workMode != mode else { return }
+              var settings = app.config
+              settings.workMode = mode
+              app.save(settings)
+            } label: {
+              Text(localized(mode, en))
+                .font(.body.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 31)
+                .background {
+                  if workMode == mode {
+                    RoundedRectangle(cornerRadius: 5)
+                      .fill(Color.accentColor.opacity(0.22))
+                      .matchedGeometryEffect(id: "selected mode", in: modeSelection)
+                  }
+                }
+            }.buttonStyle(RowButtonStyle())
+              .accessibilityAddTraits(workMode == mode ? .isSelected : [])
+          }
+        }.padding(3)
+          .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: workMode)
+        changingDescription(modeDescription(workMode))
+        Text(en ? "A selected code completion model stays loaded while the service runs." : "指定的代码补全模型在服务运行期间保持常驻。")
+          .font(.callout).foregroundStyle(.secondary)
       }
       Section(en ? "Startup" : "启动方式") {
-        Picker(en ? "Start AI service" : "启动 AI 服务", selection: Binding(get: { app.startup.mode }, set: { app.setStartup(Startup(mode: $0, apps: app.startup.apps)) })) {
+        Picker(en ? "Start AI service" : "启动 AI 服务", selection: Binding(get: { startMode }, set: {
+          app.setStartup(Startup(mode: $0, apps: app.startup.apps))
+        })) {
           ForEach(["demand","login","manual"], id: \.self) { Text(localized($0,en)).tag($0) }
         }
+        changingDescription(startupDescription(startMode))
         if app.startup.mode == "demand" {
           ForEach(app.startup.apps, id: \.self) { id in
             HStack {
@@ -195,7 +409,6 @@ struct Preferences: View {
             }
           }
           Button(en ? "Choose applications…" : "选择关联应用…", action: addApp)
-          Text(en ? "A lightweight observer watches app launches. Local API connections also wake the service. After at least one idle minute it releases managed models and sleeps." : "轻量监听组件接收应用启动通知，本机 API 请求也可唤醒服务。关联应用退出且空闲至少一分钟后，服务释放托管模型并停止。").font(.caption)
         }
         if !app.installed || app.status == nil {
           Button(app.installed ? (en ? "Start now" : "立即启动") : (en ? "Enable AI service" : "启用 AI 服务")) { app.start(port: port, backend: backend) }
@@ -220,7 +433,8 @@ struct Preferences: View {
         TextField(en ? "Backend port" : "后端端口", text: $backend).disabled(app.installed)
         Text(config.maxResident == 2 ? (en ? "Run one main AI model and one code completion model." : "同时运行一个主 AI 模型和一个代码补全模型。") : (en ? "Run one model at a time." : "同时仅运行一个模型。"))
         Stepper(en ? "Resident limit" : "驻留数量限制", value: $config.maxResident, in: 1...2)
-        TextField(en ? "Memory reserve (GiB)" : "保留内存（GiB）", value: $config.reserveGiB, format: .number)
+        TextField(en ? "Memory reserve (GB)" : "保留内存（GB）", value: reserveGB,
+          format: .number.precision(.fractionLength(2)).locale(locale))
         TextField(en ? "Queue timeout (seconds)" : "排队超时（秒）", value: $config.queueTimeoutSeconds, format: .number)
         ForEach(config.groups.keys.sorted(), id: \.self) { k in
           Toggle(localized(k,en), isOn: Binding(get: { config.groups[k] == 1 }, set: { config.groups[k] = $0 ? 1 : 0 }))
@@ -234,7 +448,7 @@ struct Preferences: View {
           var s = app.config; s.maxResident = config.maxResident; s.reserveGiB = config.reserveGiB; s.groups = config.groups; s.queueTimeoutSeconds = config.queueTimeoutSeconds; app.save(s)
         }
         Text(app.status == nil ? (en ? "Service stopped" : "服务未运行") : (en ? "Service connected" : "服务已连接"))
-        if !app.error.isEmpty { Text(app.error).font(.caption.monospaced()).textSelection(.enabled) }
+        if !app.error.isEmpty { Text(decimalCapacityInMessage(app.error)).font(.caption.monospaced()).textSelection(.enabled) }
         Button(en ? "Show service logs" : "查看服务日志") { NSWorkspace.shared.open(Tool.root) }
         if app.installed { Button(en ? "Disable and restore original Ollama…" : "停用并恢复原 Ollama 服务…") { confirm = "restore" } }
       }
@@ -252,8 +466,14 @@ struct Preferences: View {
   }
 }
 
+private struct EventGroup: Identifiable {
+  let rows: [Activity]
+  var id: String { rows.first?.requestId ?? rows.first?.id ?? "" }
+}
+
 struct Events: View {
   @EnvironmentObject var app: Manager
+  @Environment(\.locale) private var locale
   var en: Bool
   @State private var filter = "all"
   @State private var search = ""
@@ -270,7 +490,7 @@ struct Events: View {
     }
     let filtered: [[Activity]] = order.compactMap { key in
       guard let group = map[key], group.contains(where: { filter == "all" || $0.event == filter }),
-        search.isEmpty || group.contains(where: { ([$0.model ?? ""] + ($0.models ?? [])).joined(separator: " ").localizedCaseInsensitiveContains(search) }) else { return nil }
+        search.isEmpty || group.contains(where: { ([$0.model ?? ""] + ($0.models ?? [])).flatMap { [$0, app.title(for: $0)] }.joined(separator: " ").localizedCaseInsensitiveContains(search) }) else { return nil }
       return group
     }
     return filtered.sorted { ($0.last?.at ?? "") > ($1.last?.at ?? "") }
@@ -281,43 +501,87 @@ struct Events: View {
     return String(format: "%.1f min", Double(ms)/60000)
   }
   func date(_ a: Activity) -> Date? { iso.date(from: a.at) ?? ISO8601DateFormatter().date(from: a.at) }
-  var body: some View {
-    HStack {
-      TextField(en ? "Search model names" : "搜索模型名称", text: $search)
-      Picker(en ? "Type" : "类型", selection: $filter) {
-        Text(en ? "All events" : "全部事件").tag("all")
-        ForEach(["loading","switch-ready","unloaded","finished","waiting","error"], id: \.self) { Text(localized($0,en)).tag($0) }
-      }.fixedSize()
+  private func eventIcon(_ event: String) -> (String, Color) {
+    switch event {
+    case "finished": ("checkmark.circle.fill", .green)
+    case "loading", "switch-ready": ("arrow.down.circle", .blue)
+    case "releasing", "unloaded": ("arrow.up.circle", .purple)
+    case "waiting": ("clock", .orange)
+    case "error": ("exclamationmark.circle.fill", .red)
+    default: ("info.circle", .secondary)
     }
-    let days = Dictionary(grouping: groups, by: { group in group.last.flatMap(date).map { Calendar.current.startOfDay(for: $0) } ?? .distantPast })
-    List {
-      if days.isEmpty { Text(en ? "No matching events" : "暂无符合条件的记录").foregroundStyle(.secondary) }
-      ForEach(days.keys.sorted(by: >), id: \.self) { day in
-        Section(day.formatted(date: .abbreviated, time: .omitted)) {
-          ForEach(Array((days[day] ?? []).enumerated()), id: \.offset) { _, rows in
-            if let a = rows.last(where: { filter == "all" || $0.event == filter }) {
-              DisclosureGroup {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, item in
-                  Text(String(decoding: (try? JSONEncoder().encode(item)) ?? Data(), as: UTF8.self)).font(.caption.monospaced()).textSelection(.enabled)
-                }
-              } label: {
-                HStack {
-                  Text(date(a)?.formatted(date: .omitted, time: .standard) ?? "—").monospacedDigit().foregroundStyle(.secondary)
-                  Text(localized(a.event,en))
-                  Text(a.model ?? a.models?.joined(separator: ", ") ?? "").lineLimit(1)
-                  Spacer()
-                  if let ms = a.elapsedMs ?? a.waitMs { Text(duration(ms)).monospacedDigit() }
-                }
-              }
-            }
-          }
+  }
+  private func eventName(_ event: Activity) -> String {
+    ([event.model].compactMap { $0 } + (event.models ?? [])).map { app.title(for: $0) }.joined(separator: ", ")
+  }
+  private func eventRow(_ rows: [Activity], event: Activity) -> some View {
+    let (symbol, color) = eventIcon(event.event)
+    return DetailRow(en ? "Show or hide event details" : "展开或收起记录详情") {
+      if let ms = event.elapsedMs ?? event.waitMs {
+        Text(duration(ms)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+      }
+    } summary: {
+      Image(systemName: symbol).font(.title3).foregroundStyle(color).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 4) {
+        Text(localized(event.event, en)).font(.system(size: 15, weight: .semibold))
+        if let name = eventName(event).nonempty {
+          Text(name).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+        }
+      }.frame(minHeight: 48, alignment: .leading)
+      Spacer(minLength: 6)
+      Text(date(event)?.formatted(.dateTime.hour().minute().second().locale(locale)) ?? "—")
+        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+    } details: {
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach(rows) { item in
+          Text(decimalCapacityInMessage(String(decoding: (try? JSONEncoder().encode(item)) ?? Data(), as: UTF8.self)))
+            .font(.caption.monospaced()).textSelection(.enabled)
         }
       }
     }
-    Button(en ? "Clear activity…" : "清除运行记录…") { clear = true }.disabled(app.status == nil)
-      .alert(en ? "Clear recorded events?" : "清除已有运行记录？", isPresented: $clear) {
-        Button(en ? "Cancel" : "取消", role: .cancel) {}
-        Button(en ? "Clear" : "清除", role: .destructive) { app.act { _ = try await Tool.request("/clear", body: Data("{}".utf8)) } }
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 10) {
+        searchField(en ? "Search model names" : "搜索模型名称", text: $search)
+        Picker(en ? "Type" : "类型", selection: $filter) {
+          Text(en ? "All events" : "全部事件").tag("all")
+          ForEach(["loading","switch-ready","releasing","unloaded","finished","waiting","error"], id: \.self) {
+            Text(localized($0,en)).tag($0)
+          }
+        }.labelsHidden().fixedSize().accessibilityLabel(en ? "Event type" : "事件类型")
+        Button { clear = true } label: { Image(systemName: "trash") }
+          .help(en ? "Clear activity…" : "清除运行记录…")
+          .accessibilityLabel(en ? "Clear activity" : "清除运行记录")
+          .disabled(app.status == nil || (app.status?.activity.isEmpty ?? true) || app.working)
       }
+      let days = Dictionary(grouping: groups, by: { group in
+        group.last(where: { filter == "all" || $0.event == filter }).flatMap(date).map { Calendar.current.startOfDay(for: $0) } ?? .distantPast
+      })
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          if days.isEmpty {
+            Text(en ? "No matching events" : "暂无符合条件的记录").foregroundStyle(.secondary).padding(.vertical, 18)
+          }
+          ForEach(days.keys.sorted(by: >), id: \.self) { day in
+            Text(day.formatted(.dateTime.year().month(.abbreviated).day().locale(locale)))
+              .font(.headline).padding(.top, 12).padding(.bottom, 5).accessibilityAddTraits(.isHeader)
+            ForEach((days[day] ?? []).map(EventGroup.init)) { group in
+              let rows = group.rows
+              if let event = rows.last(where: { filter == "all" || $0.event == filter }) {
+                eventRow(rows, event: event)
+                Divider()
+              }
+            }
+          }
+        }.padding(.trailing, 8)
+      }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .alert(en ? "Clear recorded events?" : "清除已有运行记录？", isPresented: $clear) {
+      Button(en ? "Cancel" : "取消", role: .cancel) {}
+      Button(en ? "Clear" : "清除", role: .destructive) {
+        app.act { _ = try await Tool.request("/clear", body: Data("{}".utf8)) }
+      }
+    }
   }
 }

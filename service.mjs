@@ -9,6 +9,7 @@ import {
   mkdirSync,
   unlinkSync,
   renameSync,
+  chmodSync,
   constants,
 } from "node:fs";
 import { defaults, migrateSettings } from "./policy.mjs";
@@ -29,6 +30,7 @@ const agents = join(homedir(), "Library/LaunchAgents");
 const label = "org.ollama-residency.manager" + (test ? "." + test : "");
 const domain = "gui/" + process.getuid();
 const statePath = join(root, "installation.json");
+const serviceVersion = 3;
 const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
@@ -57,6 +59,24 @@ const live = (l) =>
   spawnSync("/bin/launchctl", ["print", domain + "/" + l], { stdio: "ignore" }).status === 0;
 const hash = (b) => createHash("sha256").update(b).digest("hex");
 const plist = (f) => JSON.parse(run("/usr/bin/plutil", ["-convert", "json", "-o", "-", f]));
+function installHelper(name, build) {
+  const helpers = join(root, "Helpers");
+  mkdirSync(helpers, { recursive: true, mode: 0o700 });
+  const destination = join(helpers, name);
+  const bundled = join(src, "../Helpers", name);
+  const temporary = join(helpers, "." + name + "-" + randomUUID());
+  try {
+    if (existsSync(bundled)) copyFileSync(bundled, temporary, constants.COPYFILE_EXCL);
+    else build(temporary);
+    if (existsSync(destination) && readFileSync(destination).equals(readFileSync(temporary)))
+      return destination;
+    chmodSync(temporary, 0o700);
+    renameSync(temporary, destination);
+    return destination;
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
+}
 const atomic = (path, obj) => {
   const tmp = path + "." + randomUUID();
   writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600, flag: "wx" });
@@ -289,16 +309,10 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
       /process\.env\.RESIDENCY_AUTOCOMPLETE\s*\?\?\s*"([^"]+)"/.exec(script)?.[1];
     if (selected) settingsStore(root).save({ ...defaults(), autocomplete: selected });
   }
-  const activator=join(runtime,"socket-launch");
-  const bundled=join(src,"../Helpers/socket-launch");
-  if(existsSync(bundled))copyFileSync(bundled,activator,constants.COPYFILE_EXCL);
-  else run("/usr/bin/xcrun",["clang","-Os","-Wall","-Werror",join(src,"macos/activate.c"),"-o",activator]);
-  const observer = join(runtime, "workspace-observer");
-  if (startup.mode === "demand") {
-    const helper = join(src, "../Helpers/workspace-observer");
-    if (existsSync(helper)) copyFileSync(helper, observer, constants.COPYFILE_EXCL);
-    else run("/usr/bin/xcrun", ["swiftc", "-O", join(src, "macos/WorkspaceObserver.swift"), "-o", observer]);
-  }
+  const activator = startup.mode === "manual" ? null : installHelper("socket-launch", target =>
+    run("/usr/bin/xcrun", ["clang", "-Os", "-Wall", "-Werror", join(src, "macos/activate.c"), "-o", target]));
+  const observer = startup.mode !== "demand" ? null : installHelper("workspace-observer", target =>
+    run("/usr/bin/xcrun", ["swiftc", "-O", join(src, "macos/WorkspaceObserver.swift"), "-o", target]));
   const privateJobs = join(backup, "jobs");
   mkdirSync(privateJobs, { mode: 0o700 });
   const entries = [];
@@ -313,14 +327,14 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   entries.push([
     gateway,
     // Register the listener before Node starts, including during a legacy migration.
-    [...(startup.mode !== "manual" ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
+    [...(activator ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
     { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b),
       RESIDENCY_STARTUP: startup.mode,
       ...(previous !== "legacy" && startup.mode === "demand" ? { RESIDENCY_OWN_BACKEND: domain + "/" + backend } : {}) },
     startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
   ]);
   if (startup.mode === "demand")
-    entries.push([label + ".workspace", [observer, root, String(p), gateway, ...startup.apps], {}, {}]);
+    entries.push([label + ".workspace", [observer, root, String(p)], {}, {}]);
   const jobs = entries.map(([id, args, env, opts]) => ({
     id, xml: formatJob(id, args, env, opts),
     path: startup.mode === "manual" ? join(privateJobs, id + ".plist") : file(id)
@@ -332,7 +346,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     backup: prior?.backup ?? backup,
     port: p,
     backendPort: b,
-    startup, version: 2,
+    startup, version: serviceVersion,
     jobs: jobs.map((j) => ({ id: j.id, path: j.path, hash: hash(j.xml) })),
   };
   const removed = [], created = [];
@@ -340,7 +354,8 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     if (prior) {
       if (jobRunning(gateway)) {
         drain();
-        if (prior.version === 2 && startup.mode !== "login") control("release-idle");
+        if (prior.version >= 2 && startup.mode !== prior.startup?.mode && startup.mode !== "login")
+          control("release-idle");
       }
       for (const j of [...previousJobs].reverse()) {
         safeRemoveJob(j);
@@ -420,7 +435,7 @@ async function main() {
       console.log(JSON.stringify(result));
     } else if (action === "configure" || action === "upgrade") {
       const oldState = existsSync(statePath) ? state() : null;
-      if (action === "upgrade" && (!oldState || oldState.version === 2)) return;
+      if (action === "upgrade" && (!oldState || oldState.version >= serviceVersion)) return;
       const next = action === "upgrade" ? (oldState.startup ?? choice("login", [])) : choice(p, JSON.parse(b ?? "[]"));
       if (existsSync(statePath)) {
         const old = state();
@@ -431,7 +446,17 @@ async function main() {
             if (snapshot.settings) settingsStore(root).save(migrateSettings(snapshot.settings));
           }
         }
-        await install(old.port, old.backendPort, next, false, old);
+        if (action === "configure" && old.version === serviceVersion && old.startup.mode === next.mode) {
+          const unchanged = old.startup.apps.length === next.apps.length &&
+            next.apps.every(id => old.startup.apps.includes(id));
+          if (unchanged) return;
+          // A directory event wakes the existing observer when this file is replaced.
+          atomic(statePath, { ...old, startup: next });
+        } else {
+          const keepManualRunning = next.mode === "manual" && old.startup?.mode === "manual" &&
+            jobRunning(label + ".gateway");
+          await install(old.port, old.backendPort, next, keepManualRunning, old);
+        }
       }
       atomic(prefPath, next);
     } else if (action === "start") {

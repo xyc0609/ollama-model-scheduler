@@ -152,6 +152,20 @@ try:
     printcase(idle_stopped=True)
     assert api("/api/version")["version"]
     printcase(api_wake=True)
+    # Updating associated applications must preserve both jobs and their helpers.
+    observer = command("launchctl", "print", domain+".workspace")
+    observer_pid = re.search(r"(?m)^\s*pid = (\d+)$", observer)[1]
+    gateway_before = jobpid()
+    registered = json.loads((support/"installation.json").read_text())["jobs"]
+    cli("configure","demand",json.dumps(["com.apple.finder"]))
+    expect(lambda:json.loads((support/"workspace.json").read_text())["running"])
+    observer_after = command("launchctl", "print", domain+".workspace")
+    assert re.search(r"(?m)^\s*pid = (\d+)$", observer_after)[1] == observer_pid
+    assert jobpid() == gateway_before
+    assert json.loads((support/"installation.json").read_text())["jobs"] == registered
+    cli("configure","demand",json.dumps(["com.apple.finder"]))
+    assert jobpid() == gateway_before
+    printcase(association_update_kept_gateway_and_observer=True)
     cli("configure","manual","[]")
     assert not jobpid()
     try:

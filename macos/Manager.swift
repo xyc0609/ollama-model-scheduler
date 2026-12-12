@@ -6,24 +6,6 @@ struct Host: Decodable {
   var total, available: Double
   var pressure: String
 }
-extension Host {
-  static func localReading() -> Host? {
-    var vm = vm_statistics64()
-    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
-    let result = withUnsafeMutablePointer(to: &vm) {
-      $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
-      }
-    }
-    var level: Int32 = 0
-    var length = MemoryLayout<Int32>.size
-    guard result == KERN_SUCCESS, sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &length, nil, 0) == 0,
-          let pressure = [1:"normal", 2:"warning", 4:"critical"][Int(level)] else { return nil }
-    return Host(total: Double(ProcessInfo.processInfo.physicalMemory),
-                available: (Double(vm.free_count) + Double(vm.inactive_count)) * Double(vm_kernel_page_size),
-                pressure: pressure)
-  }
-}
 struct Resident: Decodable, Identifiable {
   var name: String
   var size: Double
@@ -142,20 +124,19 @@ enum Tool {
 }
 func localized(_ code: String, _ en: Bool) -> String {
   let names = [
-    "normal": ["正常", "Normal"], "warning": ["偏高", "Elevated"], "critical": ["高", "High"],
+    "normal": ["正常", "Normal"], "warning": ["警告", "Warning"], "critical": ["严重", "Critical"],
     "eco": ["节能模式", "Eco"], "balanced": ["平衡模式", "Balanced"], "performance": ["性能模式", "Performance"],
     "login": ["登录电脑时自动启动", "Start at login"], "demand": ["使用 AI 软件时自动启动", "Start on demand"],
     "manual": ["由我手动启动", "Start manually"], "llm": ["通用 AI 助手", "AI assistant"],
     "embedding": ["向量检索", "Vector search"], "autocomplete": ["代码自动补全", "Code completion"],
     "admitted": ["已通过内存检查", "Memory check passed"], "dispatch": ["开始处理任务", "Task started"],
     "loading": ["正在加载", "Loading"], "switch-ready": ["已就绪", "Ready"], "finished": ["任务完成", "Task completed"],
-    "unloaded": ["已释放内存", "Memory released"], "releasing": ["正在释放", "Releasing"],
+    "unloaded": ["已释放内存", "Memory released"], "releasing": ["卸载中", "Releasing"],
     "waiting": ["等待执行", "Waiting"], "error": ["异常", "Issue"], "ready": ["已就绪", "Ready"],
     "active": ["正在使用", "In use"], "cold": ["未加载", "Unloaded"], "unknown": ["等待确认", "Awaiting status"]
   ]
   return names[code]?[en ? 1 : 0] ?? code
 }
-func gib(_ bytes: Double) -> String { String(format: "%.1f GiB", bytes / 1_073_741_824) }
 extension String { var nonempty: String? { isEmpty ? nil : self } }
 struct Startup: Codable, Equatable {
   var mode = "manual"
@@ -188,8 +169,12 @@ func helpFor(_ message: String, _ en: Bool) -> String {
   @Published var startup = Startup()
   @Published var offlineEvents = [Activity]()
   @Published var feedback = ""
+  private var dismissFeedback: Task<Void, Never>?
   @Published var starting = false
-  @Published var localMemory: Host?
+  @Published private(set) var displayMemory: DisplayMemory?
+  @Published private(set) var pendingMode: String?
+  @Published private(set) var pendingStartup: String?
+  @Published private(set) var workingModel: Bool = false
   @Published var legacyService = false
   private var lastIssue = ""
   private var reading = false
@@ -208,7 +193,8 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
     let installation = saved("installation.json", Installation.self)
-    legacyService = installed && installation?.version != 2
+    legacyService = installed && (installation?.version ?? 0) < 3
+    displayMemory = DisplayMemory.read()
     startup = installation?.startup
       ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())
     if let local = saved("settings.json", Settings.self) { config = local }
@@ -228,7 +214,6 @@ func helpFor(_ message: String, _ en: Bool) -> String {
       }
     } catch {
       status = nil
-      localMemory = Host.localReading()
       if let journal = try? String(contentsOf: Tool.root.appendingPathComponent("activity.jsonl"), encoding: .utf8) {
         offlineEvents = journal.split(separator: "\n").suffix(120).compactMap {
           try? JSONDecoder().decode(Activity.self, from: Data($0.utf8))
@@ -245,15 +230,29 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     guard !working else { return }
     working = true
     error = ""
+    dismissFeedback?.cancel()
+    feedback = ""
     Task {
-      feedback = ""
-      do { try await work(); feedback = "ok" } catch { self.error = error.localizedDescription }
+      do {
+        try await work()
+        feedback = "ok"
+        dismissFeedback = Task {
+          try? await Task.sleep(for: .seconds(3))
+          if !Task.isCancelled { feedback = "" }
+        }
+      } catch { self.error = error.localizedDescription }
+      while reading { try? await Task.sleep(for: .milliseconds(30)) }
+      await refresh(models: true)
       starting = false
       working = false
-      await refresh(models: true)
+      pendingMode = nil
+      pendingStartup = nil
+      workingModel = false
     }
   }
   func save(_ settings: Settings) {
+    guard !working else { return }
+    if settings.workMode != config.workMode { pendingMode = settings.workMode }
     act {
       let data = try JSONEncoder().encode(settings)
       if self.status != nil { _ = try await Tool.request("/settings", body: data) }
@@ -261,29 +260,67 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     }
   }
   func setStartup(_ value: Startup) {
+    guard !working, value != startup else { return }
+    if value.mode != startup.mode { pendingStartup = value.mode }
     act {
       let ids = try JSONEncoder().encode(value.apps)
       _ = try await Tool.service(["configure", value.mode, String(decoding: ids, as: UTF8.self)])
     }
   }
   func start(port: String, backend: String) {
+    guard !working else { return }
     starting = true
     act {
       let ids = try JSONEncoder().encode(self.startup.apps)
       _ = try await Tool.service(self.installed ? ["start"] : ["install", port, backend, self.startup.mode, String(decoding: ids, as: UTF8.self)])
     }
   }
+  func resident(_ name: String) -> Resident? {
+    guard let status, status.residencyFresh != false else { return nil }
+    return status.residents.first { modelID($0.name) == modelID(name) }
+  }
+  func modelID(_ name: String) -> String {
+    var id = name.lowercased()
+    for prefix in ["registry.ollama.ai/", "library/"] where id.hasPrefix(prefix) {
+      id.removeFirst(prefix.count)
+    }
+    if id.split(separator: "/").last?.contains(":") == false { id += ":latest" }
+    return id
+  }
+  func title(for name: String) -> String {
+    if let title = config.models[modelID(name)]?.displayName?.nonempty { return title }
+    let short = shortTitle(name)
+    let hasNamesake = models.contains { modelID($0.name) != modelID(name) && shortTitle($0.name) == short }
+    if hasNamesake, let separator = name.lastIndex(of: ":"), name[separator...].firstIndex(of: "/") == nil {
+      let variant = readable(String(name[name.index(after: separator)...]))
+      return short + " · " + variant
+    }
+    return short
+  }
+  private func shortTitle(_ name: String) -> String {
+    let base = name.split(separator: "/").last.map(String.init) ?? name
+    return readable(base.split(separator: ":").first.map(String.init) ?? name)
+  }
+  private func readable(_ text: String) -> String {
+    text.replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+  }
+
   func modelState(_ name: String) -> String {
     guard let s = status else { return "unknown" }
-    if let phase = s.phases?[name.lowercased()] { return phase }
-    if [s.queue.active, s.autocompleteQueue.active].contains(name) { return "active" }
-    if ((s.queue.pending ?? []) + (s.autocompleteQueue.pending ?? [])).contains(name) { return "waiting" }
+    let id = modelID(name)
+    if let phase = s.phases?[id] { return phase }
+    if [s.queue.active, s.autocompleteQueue.active].compactMap({ $0 }).map(modelID).contains(id) {
+      return s.residencyFresh != false && resident(name) == nil ? "waiting" : "active"
+    }
+    if ((s.queue.pending ?? []) + (s.autocompleteQueue.pending ?? [])).map(modelID).contains(id) { return "waiting" }
     if s.residencyFresh == false { return "unknown" }
-    if s.residents.contains(where: { $0.name == name }) { return "ready" }
-    if s.activity.last(where: { $0.model == name })?.event == "error" { return "error" }
+    if resident(name) != nil { return "ready" }
+    if s.activity.last(where: { $0.model.map(modelID) == id })?.event == "error" { return "error" }
     return "cold"
   }
   func change(_ model: Model, _ action: String) {
+    guard !working else { return }
+    workingModel = true
     act {
       _ = try await Tool.request(
         "/model", body: JSONEncoder().encode(["model": model.name, "action": action]))
@@ -316,6 +353,7 @@ struct Console: View {
   @AppStorage("appearance") var appearance = 0
   @AppStorage("selectedPage") var page: Page = .dashboard
   @Environment(\.scenePhase) var phase
+  @Environment(\.accessibilityReduceMotion) var reduceMotion
   var body: some View {
     NavigationSplitView {
       List(Page.allCases, selection: Binding<Page?>(get: { page }, set: { if let p = $0 { page = p } })) { p in Label(p.title(en), systemImage: p.icon).tag(p) }
@@ -323,9 +361,13 @@ struct Console: View {
     } detail: {
       VStack(alignment: .leading, spacing: 16) {
         HStack {
-          Text(page.title(en)).font(.largeTitle.bold())
+          Text(page.title(en)).font(.largeTitle.bold()).id(page)
           Spacer()
           if app.working { ProgressView().controlSize(.small) }
+          else if app.error.isEmpty && !app.feedback.isEmpty {
+            Label(en ? "Changes applied" : "操作已完成", systemImage: "checkmark")
+              .font(.callout).foregroundStyle(.secondary)
+          }
           Button {
             Task { await app.refresh(models: true) }
           } label: {
@@ -334,7 +376,7 @@ struct Console: View {
           .help(en ? "Refresh" : "刷新")
         }
         if app.legacyService {
-          Button(en ? "Update the installed background service to 2.0" : "将已安装的后台服务更新到 2.0") {
+          Button(en ? "Update background service" : "更新后台服务") {
             app.act { _ = try await Tool.service(["upgrade"]) }
           }
         }
@@ -349,26 +391,40 @@ struct Console: View {
             }
           }
         }
-        if app.error.isEmpty && !app.feedback.isEmpty {
-          Text(en ? "Changes applied" : "操作已完成").font(.caption).foregroundStyle(.secondary)
+        ZStack(alignment: .topLeading) {
+          Group {
+            switch page {
+            case .dashboard: Dashboard(en: en)
+            case .models: Models(en: en)
+            case .settings: Preferences(en: en)
+            case .activity: Events(en: en)
+            }
+          }
+          .id(page)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(x: 5, y: 3)))
         }
-        switch page {
-        case .dashboard: Dashboard(en: en)
-        case .models: Models(en: en)
-        case .settings: Preferences(en: en)
-        case .activity: Events(en: en)
-        }
-        Spacer(minLength: 0)
-      }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: page)
+      }
+      .padding(.horizontal, 22)
+      .padding(.vertical, 16)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }.frame(minWidth: 640, minHeight: 450)
       .environment(\.locale, Locale(identifier: en ? "en" : "zh_CN"))
       .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
       .task(id: phase) {
         guard phase == .active else { return }
         await app.refresh(models: true)
+        var lastRefresh = Date.now
         while !Task.isCancelled {
-          try? await Task.sleep(nanoseconds: 5_000_000_000)
-          if !Task.isCancelled { await app.refresh() }
+          try? await Task.sleep(for: .milliseconds(750))
+          let busy = app.workingModel || !(app.status?.phases?.isEmpty ?? true)
+          guard !Task.isCancelled else { break }
+          if busy || Date.now.timeIntervalSince(lastRefresh) >= 5 {
+            await app.refresh()
+            lastRefresh = .now
+          }
         }
       }
   }
@@ -395,8 +451,12 @@ struct Console: View {
             ? (en ? "Service running" : "服务运行中") : (en ? "Service offline" : "服务未运行")
         ).font(.headline)
         if let st = app.status {
-          Text((en ? "Available · " : "可用内存 · ") + gib(st.memory.available))
-          ForEach(st.residents) { Text($0.name + " · " + gib($0.size)).font(.caption) }
+          if let memory = app.displayMemory {
+            Text((en ? "Available · " : "可用内存 · ") + gigabytes(memory.available))
+          }
+          if st.residencyFresh != false {
+            ForEach(st.residents) { Text(app.title(for: $0.name) + " · " + gigabytes($0.size)).font(.caption) }
+          }
         }
         Divider()
         Button(en ? "Open manager" : "打开管理器") {
