@@ -40,13 +40,13 @@ struct Dashboard: View {
           let completionID = app.modelID(selected)
           let activeNames = (status.phases ?? [:]).keys.sorted()
           let occupied = status.residencyFresh == false ? [] : status.residents.map(\.name)
-          let main = occupied.filter { app.modelID($0) != completionID } +
+          let shared = occupied.filter { app.modelID($0) != completionID } +
             activeNames.filter { id in
               id != completionID && !occupied.contains { app.modelID($0) == id }
             }.map { id in app.models.first { app.modelID($0.name) == id }?.name ?? id }
           ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 12) { mainCard(main); completionCard(selected) }
-            VStack(alignment: .leading, spacing: 10) { mainCard(main); completionCard(selected) }
+            HStack(alignment: .top, spacing: 12) { sharedCard(shared); completionCard(selected) }
+            VStack(alignment: .leading, spacing: 10) { sharedCard(shared); completionCard(selected) }
           }
           if status.residencyFresh == false {
             Text(en ? "Waiting for a fresh model reading from Ollama." : "正在等待 Ollama 返回最新的模型状态。")
@@ -75,21 +75,31 @@ struct Dashboard: View {
       Text(value).fontWeight(.medium)
     }
   }
-  private func mainCard(_ names: [String]) -> some View {
-    GroupBox(en ? "Main AI model" : "主 AI 模型") {
+  private func sharedCard(_ names: [String]) -> some View {
+    GroupBox(en ? "Main model · shared slot" : "主模型 · 共享位置") {
       VStack(alignment: .leading, spacing: 10) {
         if names.isEmpty {
           Text(app.status?.residencyFresh == false ? localized("unknown", en) :
             (en ? "No main model loaded" : "暂无主模型驻留")).foregroundStyle(.secondary)
         }
-        ForEach(names, id: \.self) { modelSummary($0) }
+        ForEach(names, id: \.self) { name in
+          let group = app.models.first { app.modelID($0.name) == app.modelID(name) }?.group
+          if let group, ["embedding", "autocomplete"].contains(group) {
+            Text(en ? "Shared slot occupied by a supporting model" : "辅助模型正在占用共享位置")
+              .font(.callout).foregroundStyle(.secondary)
+          }
+          modelSummary(name)
+        }
       }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
     }
   }
   private func completionCard(_ name: String) -> some View {
     GroupBox(en ? "Code completion model" : "代码自动补全模型") {
       Group {
-        if name.isEmpty { Text(en ? "No model selected" : "尚未指定补全模型").foregroundStyle(.secondary) }
+        if name.isEmpty {
+          Text(en ? "Choose a dedicated model in Models." : "在「模型」中指定常驻补全模型。")
+            .foregroundStyle(.secondary)
+        }
         else { modelSummary(name) }
       }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -183,6 +193,7 @@ struct Models: View {
   @Environment(\.locale) private var locale
   var en: Bool
   @State private var editing: Model?
+  @State private var preview: Model?
   @State private var search = ""
 
   private var matches: [Model] {
@@ -219,22 +230,45 @@ struct Models: View {
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .sheet(item: $editing) { ModelEditor(model: $0, settings: app.config, en: en) }
+    .alert(en ? "Change dedicated completion model?" : "更换常驻补全模型？",
+           isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } }),
+           presenting: preview) { model in
+      Button(en ? "Cancel" : "取消", role: .cancel) {}
+      Button(en ? "Set dedicated model" : "设为常驻补全") { app.keepCompletionReady(model) }
+    } message: { model in
+      let current = app.title(for: app.config.autocomplete)
+      let next = app.title(for: model.name)
+      Text(en ? "\(next) will take the dedicated completion slot from \(current)." :
+        "\(next) 将接替 \(current) 使用独立的补全位置。")
+    }
   }
 
   private func row(_ model: Model) -> some View {
     let resident = app.resident(model.name)
     let state = app.modelState(model.name)
+    let canChooseCompletion = model.supportsDedicatedCompletion && model.group == "autocomplete" && !model.pinned
+    let connected = app.status != nil && app.status?.residencyFresh != false && !app.working
     return DetailRow(en ? "Show or hide model details" : "展开或收起模型详情") {
-      let canUse = app.status != nil && app.status?.residencyFresh != false && !app.working &&
-        !["loading", "releasing", "waiting", "active"].contains(state) && !(resident != nil && model.pinned)
-      Button(resident == nil ? (en ? "Load" : "加载模型") : (en ? "Release memory" : "释放内存")) {
-        app.change(model, resident == nil ? "load" : "unload")
-      }.disabled(!canUse)
+      let isIdle = !["loading", "releasing", "waiting", "active"].contains(state)
+      if canChooseCompletion && resident == nil {
+        Button(en ? "Set dedicated" : "设为常驻补全") { chooseCompletion(model) }
+          .help(en ? "Warm this model in the dedicated completion slot." : "将此模型加载到独立的补全位置。")
+          .disabled(!connected || !isIdle)
+      } else {
+        Button(resident == nil ? (en ? "Load" : "加载模型") : (en ? "Release memory" : "释放内存")) {
+          app.change(model, resident == nil ? "load" : "unload")
+        }
+        .disabled(!connected || !isIdle || (resident != nil && model.pinned))
+      }
     } summary: {
       VStack(alignment: .leading, spacing: 5) {
         Text(app.title(for: model.name)).font(.system(size: 16, weight: .semibold)).lineLimit(2)
         Text((en ? "File " : "文件 ") + gigabytes(model.bytes, locale: locale))
           .font(.callout).foregroundStyle(.secondary)
+        if model.group == "embedding" {
+          Text(en ? "Shares the main model slot" : "与主模型共用驻留位置")
+            .font(.callout).foregroundStyle(.secondary)
+        }
         if let resident {
           Text((en ? "In memory " : "运行内存 ") + gigabytes(resident.size, locale: locale))
             .font(.callout).foregroundStyle(.secondary)
@@ -255,10 +289,28 @@ struct Models: View {
         LabeledContent(en ? "Classification" : "模型分类", value: localized(model.group, en))
         LabeledContent(en ? "Residency" : "驻留配置", value: model.pinned ? (en ? "Dedicated completion" : "常驻补全") : localized(app.config.workMode ?? "balanced", en))
         LabeledContent(en ? "Shared weights" : "共享权重", value: model.aliases?.joined(separator: ", ").nonempty ?? "—")
-        Button(en ? "Edit model" : "编辑模型") { editing = model }
+        if model.group == "embedding" {
+          Text(en ? "Loading this model releases any other model in the shared slot." :
+            "加载该模型会先释放共享位置中原有的模型。").foregroundStyle(.secondary)
+        }
+        HStack {
+          Button(en ? "Edit model" : "编辑模型") { editing = model }
+          if canChooseCompletion && resident != nil {
+            Button(en ? "Set dedicated" : "设为常驻补全") { chooseCompletion(model) }
+              .disabled(!connected)
+          }
+        }
       }.font(.callout).textSelection(.enabled)
     }
   }
+  private func chooseCompletion(_ model: Model) {
+    if app.config.autocomplete.isEmpty {
+      app.keepCompletionReady(model)
+    } else {
+      preview = model
+    }
+  }
+
 }
 
 private func searchField(_ label: String, text: Binding<String>) -> some View {
@@ -292,10 +344,10 @@ struct ModelEditor: View {
       }
       Stepper((en ? "Queue priority · " : "排队优先级 · ") + String(rule.wrappedValue.priority ?? 4),
         value: Binding(get: { rule.wrappedValue.priority ?? 4 }, set: { rule.wrappedValue.priority = $0 }), in: 0...9)
-      if model.capabilities.contains("completion") && model.bytes <= 12 * gibibyte && (model.parameters ?? 0) > 0 && (model.parameters ?? 0) <= 14e9 {
+      if model.supportsDedicatedCompletion {
         Toggle(en ? "Keep ready for code completion" : "设为常驻代码补全模型", isOn: Binding(get: { settings.autocomplete == model.name }, set: { on in
-          settings.autocomplete = on ? model.name : ""
-          if on { rule.wrappedValue.group = "autocomplete"; settings.groups["autocomplete"] = 1 }
+          if on { app.selectCompletion(model, in: &settings) }
+          else { settings.autocomplete = "" }
         }))
       }
       HStack { Button(en ? "Cancel" : "取消") { dismiss() }; Spacer()
@@ -516,6 +568,11 @@ struct Events: View {
   }
   private func eventRow(_ rows: [Activity], event: Activity) -> some View {
     let (symbol, color) = eventIcon(event.event)
+    // A switch and its release share a request ID. Keep the confirmed release
+    // visible even when the group headline is the new model's completed task.
+    let released = rows.filter { $0.event == "unloaded" && $0.id != event.id }
+      .flatMap { $0.models ?? [] }
+    let releasedNames = released.map { app.title(for: $0) }.joined(separator: ", ")
     return DetailRow(en ? "Show or hide event details" : "展开或收起记录详情") {
       if let ms = event.elapsedMs ?? event.waitMs {
         Text(duration(ms)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
@@ -526,6 +583,14 @@ struct Events: View {
         Text(localized(event.event, en)).font(.system(size: 15, weight: .semibold))
         if let name = eventName(event).nonempty {
           Text(name).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+        }
+        if filter == "all", !releasedNames.isEmpty {
+          Label {
+            Text((en ? "Released memory · " : "已释放内存 · ") + releasedNames)
+              .lineLimit(2)
+          } icon: {
+            Image(systemName: "arrow.up.circle").foregroundStyle(.purple)
+          }.font(.callout).foregroundStyle(.secondary)
         }
       }.frame(minHeight: 48, alignment: .leading)
       Spacer(minLength: 6)

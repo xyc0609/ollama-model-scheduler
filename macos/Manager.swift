@@ -61,6 +61,11 @@ struct Model: Decodable, Identifiable {
   var capabilities: [String]
   var bytes: Double
   var id: String { name }
+  var supportsDedicatedCompletion: Bool {
+    let count = parameters ?? 0
+    return capabilities.contains("completion") && bytes > 0 && bytes <= 12 * gibibyte
+      && count > 0 && count <= 14e9
+  }
 }
 enum Tool {
   static let fm = FileManager.default
@@ -258,6 +263,18 @@ func helpFor(_ message: String, _ en: Bool) -> String {
       if self.status != nil { _ = try await Tool.request("/settings", body: data) }
       else { _ = try await Tool.service(["settings", String(decoding: data, as: UTF8.self)]) }
     }
+  }
+  func selectCompletion(_ model: Model, in settings: inout Settings) {
+    settings.autocomplete = model.name
+    settings.models[modelID(model.name), default: Rule()].group = "autocomplete"
+    settings.groups["autocomplete"] = 1
+  }
+  func keepCompletionReady(_ model: Model) {
+    guard !working, model.supportsDedicatedCompletion else { return }
+    var settings = config
+    selectCompletion(model, in: &settings)
+    workingModel = true
+    save(settings)
   }
   func setStartup(_ value: Startup) {
     guard !working, value != startup else { return }

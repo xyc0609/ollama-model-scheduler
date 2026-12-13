@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.2
+
+- Show confirmed model releases in grouped activity summaries.
+- Offer a dedicated completion action for eligible coding models and identify embeddings that use the shared model slot.
+- 运行记录直接显示已释放的模型，模型列表提供常驻补全入口并标明向量模型的共享位置。
+
 ## 2.0.1
 
 - Report used, available and total system memory in decimal GB. The Home gauge shows used memory and follows the macOS pressure level.
