@@ -65,7 +65,9 @@ struct Dashboard: View {
     }
   }
   private func residentCard(_ status: Status) -> some View {
-    let residents = status.residencyFresh == false ? [] : status.residents
+    let residents = status.residencyFresh == false ? [] : status.residents.sorted { lhs, rhs in
+      lhs.size == rhs.size ? lhs.name < rhs.name : lhs.size > rhs.size
+    }
     let mains = residents.filter { ($0.role ?? "llm") == "llm" }.count
     let total = residents.reduce(0) { $0 + $1.size }
     let runningIDs = Set(residents.map { app.modelID($0.name) })
@@ -92,8 +94,11 @@ struct Dashboard: View {
                 .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-            Text(gigabytes(resident.size)).font(.callout.monospacedDigit())
+            Text(gigabytes(resident.size)).font(.callout.monospacedDigit()).fixedSize()
             ModelBadge(state: app.modelState(resident.name), en: en)
+          }
+          if resident.id != residents.last?.id || !transitions.isEmpty {
+            residentDivider
           }
         }
         ForEach(transitions, id: \.self) { id in
@@ -102,6 +107,7 @@ struct Dashboard: View {
             Spacer()
             ModelBadge(state: app.modelState(id), en: en)
           }
+          if id != transitions.last { residentDivider }
         }
         if status.settings.autocomplete.isEmpty {
           Text(en ? "You can designate a completion model in Models." : "可在「模型」中指定优先常驻的补全模型。")
@@ -120,6 +126,13 @@ struct Dashboard: View {
         }
       }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
     }
+  }
+
+  private var residentDivider: some View {
+    Rectangle()
+      .fill(.primary.opacity(0.2))
+      .frame(height: 1)
+      .accessibilityHidden(true)
   }
 
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.2
+
+- Sort resident models on Home by runtime memory use, largest first.
+- Separate resident model rows with visible dividers.
+
 ## 2.1.1
 
 - Show “On standby” on Home for models released after idling. Keep the release reason in Activity.
