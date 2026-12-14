@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.1
+
+- Show “On standby” on Home for models released after idling. Keep the release reason in Activity.
+
 ## 2.1.0
 
 - Keep one main model and multiple verified lightweight models resident according to measured memory and pressure.

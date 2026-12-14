@@ -108,9 +108,15 @@ struct Dashboard: View {
             .font(.callout).foregroundStyle(.secondary)
         }
         if let release = status.activity.last(where: { $0.event == "unloaded" }),
-           let names = release.models, let reason = release.reason, !names.isEmpty {
-          Label(names.map(app.title(for:)).joined(separator: ", ") + " · " + localized(reason, en),
-                systemImage: "arrow.up.circle").font(.callout).foregroundStyle(.secondary)
+           let names = release.models, let reason = release.reason {
+          let idle = reason == "idle-timeout"
+          let visible = idle ? names.filter { app.modelState($0) == "cold" } : names
+          if !visible.isEmpty {
+            let label = idle ? (en ? "On standby" : "待命中") : localized(reason, en)
+            Label(visible.map(app.title(for:)).joined(separator: ", ") + " · " + label,
+                  systemImage: idle ? "clock" : "arrow.up.circle")
+              .font(.callout).foregroundStyle(.secondary)
+          }
         }
       }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
     }
