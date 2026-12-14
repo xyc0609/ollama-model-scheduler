@@ -10,6 +10,11 @@ struct Resident: Decodable, Identifiable {
   var name: String
   var size: Double
   var context_length: Int?
+  var role: String?
+  var priority: Int?
+  var preferred: Bool?
+  var residentSince: Double?
+  var idleSince: Double?
   var id: String { name }
 }
 struct QueueState: Decodable {
@@ -27,7 +32,7 @@ struct Settings: Codable {
   var maxResident = 2, reserveGiB = 8, idleSeconds = 900, queueTimeoutSeconds = 180
   var workMode: String? = "balanced"
   var autocomplete = ""
-  var groups = ["llm": 1, "autocomplete": 1, "embedding": 1]
+  var groups = ["llm": 1, "autocomplete": 1, "embedding": 1, "reranker": 1, "auxiliary": 1]
   var models = [String: Rule]()
 }
 struct Activity: Codable, Identifiable {
@@ -52,6 +57,7 @@ struct Status: Decodable {
 }
 struct Model: Decodable, Identifiable {
   var name, group: String
+  var role: String?
   var pinned: Bool
   var priority: Int
   var displayName, purpose, parameterSize, quantization: String?
@@ -133,7 +139,14 @@ func localized(_ code: String, _ en: Bool) -> String {
     "eco": ["节能模式", "Eco"], "balanced": ["平衡模式", "Balanced"], "performance": ["性能模式", "Performance"],
     "login": ["登录电脑时自动启动", "Start at login"], "demand": ["使用 AI 软件时自动启动", "Start on demand"],
     "manual": ["由我手动启动", "Start manually"], "llm": ["通用 AI 助手", "AI assistant"],
-    "embedding": ["向量检索", "Vector search"], "autocomplete": ["代码自动补全", "Code completion"],
+    "embedding": ["向量检索", "Embedding"], "autocomplete": ["代码补全", "Code completion"],
+    "reranker": ["重排序", "Reranking"], "auxiliary": ["轻量辅助", "Lightweight auxiliary"],
+    "idle-timeout": ["空闲超时", "Idle timeout"], "memory-budget": ["需要为新模型释放内存", "Memory needed for a new model"],
+    "memory-pressure": ["系统内存压力", "System memory pressure"], "main-switch": ["切换主模型", "Main model switch"],
+    "manual-release": ["手动释放", "Manual release"], "main-limit": ["已达到主模型上限", "Main model limit"],
+    "service-stop": ["服务停止", "Service stopped"], "backend-release": ["Ollama 释放", "Released by Ollama"],
+    "completion-changed": ["更换补全模型", "Completion model changed"],
+    "resident-ready": ["已就绪", "Ready"],
     "admitted": ["已通过内存检查", "Memory check passed"], "dispatch": ["开始处理任务", "Task started"],
     "loading": ["正在加载", "Loading"], "switch-ready": ["已就绪", "Ready"], "finished": ["任务完成", "Task completed"],
     "unloaded": ["已释放内存", "Memory released"], "releasing": ["卸载中", "Releasing"],
@@ -161,7 +174,7 @@ func helpFor(_ message: String, _ en: Bool) -> String {
   if text.contains("port") || text.contains("launchagent") { return en ? "The service could not take its port. Check the ports and existing services in Advanced." : "服务未能接管端口。请在高级设置中检查端口及已有服务。" }
   if text.contains("completion") || text.contains("autocomplete") { return en ? "Choose an installed model that supports code completion." : "请在模型页选择已安装且支持代码补全的模型。" }
   if text.contains("node") || text.contains("ollama.app") { return en ? "Install Ollama in Applications and Node.js 22 or later, then retry." : "请将 Ollama 安装到“应用程序”，并安装 Node.js 22 或以上版本后重试。" }
-  if text.contains("disabled") || text.contains("limit") { return en ? "Check the enabled model groups and residency limit in Advanced." : "请在高级设置中检查模型分类和驻留数量限制。" }
+  if text.contains("disabled") || text.contains("limit") { return en ? "Check enabled model groups in Advanced." : "请在高级设置中检查已启用的模型分类。" }
   return en ? "Could not complete the operation. Check that Ollama is available, then retry. Details are in Advanced." : "操作未完成。请检查 Ollama 是否可用后重试，可在高级设置查看详情。"
 }
 @MainActor final class Manager: ObservableObject {
@@ -198,7 +211,7 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
     let installation = saved("installation.json", Installation.self)
-    legacyService = installed && (installation?.version ?? 0) < 3
+    legacyService = installed && (installation?.version ?? 0) < 4
     displayMemory = DisplayMemory.read()
     startup = installation?.startup
       ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())
@@ -320,6 +333,14 @@ func helpFor(_ message: String, _ en: Bool) -> String {
   }
   private func readable(_ text: String) -> String {
     text.replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+  }
+
+  func role(for model: Model) -> String { model.role ?? model.group }
+  func lastRelease(for name: String) -> Activity? {
+    let id = modelID(name)
+    return (status?.activity ?? offlineEvents).last {
+      $0.event == "unloaded" && ($0.models ?? []).contains { modelID($0) == id }
+    }
   }
 
   func modelState(_ name: String) -> String {

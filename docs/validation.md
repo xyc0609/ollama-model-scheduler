@@ -1,5 +1,17 @@
 # Apple Silicon validation
 
+## 2.1.0 verification
+
+Measured on Apple Silicon with 137.4 GB of unified memory, macOS 27.2.1 and Ollama 0.40.21.
+
+- All 19 Node regression tests passed. The signed app and DMG built successfully.
+- An isolated back end held Qwen4, Qwen2.5 Coder, BGE and MiniLM at the same time. The gateway restarted without unloading those runners. While a second main-model request waited, the existing main request finished and Ollama confirmed its runner had unloaded before Muse loaded. All three auxiliary runners stayed resident.
+- During overlapping client checks, OpenCode CLI generated text, the AnythingLLM application backend returned a workspace chat response, and VS Code Continue received generated completion. Editor acceptance of the suggestion was outside the observation. Ollama still reported all four runners afterward.
+- Raising the reserve in an isolated service while reading actual macOS headroom released MiniLM, BGE and Qwen4 in that order. Completion remained resident. Injecting a critical pressure reading separately verified that completion was released last and restored after recovery. The runner inventory and releases came from Ollama in both checks.
+- Confirmed actual idle release of BGE after 180.06 seconds in Eco and 900.06 seconds in Balanced. In Performance, both embeddings retained their runners through the client checks and a gateway restart.
+- The installed upgrade retained settings and ports 11434 and 11435. The managed Ollama process received a safety ceiling of eight runners. A real embedding request left BGE resident alongside Qwen4 and its dedicated completion model. macOS reported normal pressure and 57 GB used at that point.
+- Ollama 0.40.21 returned 404 to the rerank capability probe. The gateway reported 501 without releasing any runner. Native reranking remains dependent on the installed Ollama version.
+
 ## 2.0.1 verification
 
 Test host was an Apple Silicon Mac on macOS 27.2.1 with Ollama 0.40.21. The following results apply to the local 2.0.1 build.

@@ -35,7 +35,7 @@ export function defaults() {
     idleSeconds: 900,
     queueTimeoutSeconds: 180,
     autocomplete: "",
-    groups: { llm: 1, autocomplete: 1, embedding: 1 },
+    groups: { llm: 1, autocomplete: 1, embedding: 1, reranker: 1, auxiliary: 1 },
     models: {},
   };
 }
@@ -49,6 +49,7 @@ function record(value) {
 export function validate(config) {
   if (!record(config) || Object.keys(config).some((k) => !Object.hasOwn(defaults(), k)))
     throw new PolicyError(400, "Unknown setting");
+  // Keep the legacy field round-trippable for rollback. Admission is memory based.
   bounded(config.maxResident, 1, 2, "maxResident");
   bounded(config.reserveGiB, 1, 2048, "reserveGiB");
   if (!Object.hasOwn(residencySeconds, config.workMode))
@@ -65,6 +66,8 @@ export function validate(config) {
   for (const builtin of ["llm", "embedding", "autocomplete"])
     if (!Object.hasOwn(config.groups, builtin))
       throw new PolicyError(400, "Missing built-in group");
+  for (const kind of ["reranker", "auxiliary"])
+    if (!Object.hasOwn(config.groups, kind)) config.groups[kind] = 1;
   for (const [name, limit] of Object.entries(config.groups)) {
     if (!/^[\p{L}\p{N} _-]{1,40}$/u.test(name) || Object.hasOwn(Object.prototype, name))
       throw new PolicyError(400, "Invalid group");
@@ -109,12 +112,18 @@ export async function macMemory(fresh = false) {
       ]);
       const number = (regex) => Number(regex.exec(vm.stdout)?.[1]);
       const page = number(/page size of (\d+)/);
-      const available = page * (number(/Pages free:\s+(\d+)/) + number(/Pages inactive:\s+(\d+)/));
+      const total = os.totalmem();
+      const used = page * (
+        Math.max(0, number(/Anonymous pages:\s+(\d+)/) - number(/Pages purgeable:\s+(\d+)/)) +
+        number(/Pages wired down:\s+(\d+)/) + number(/Pages occupied by compressor:\s+(\d+)/)
+      );
+      const reclaimable = page * (number(/Pages free:\s+(\d+)/) + number(/Pages inactive:\s+(\d+)/));
+      const available = Math.max(0, Math.min(reclaimable, total - used));
       const level = { 1: "normal", 2: "warning", 4: "critical" }[pressure.stdout.trim()];
       if (!Number.isFinite(available) || !level)
         throw new PolicyError(503, "Cannot measure system memory");
       sampledAt = Date.now();
-      return (lastMemory = { total: os.totalmem(), available, pressure: level });
+      return (lastMemory = { total, used, available, pressure: level });
     })().finally(() => {
       pendingMemory = undefined;
     });
@@ -130,14 +139,20 @@ export function classify(tag, show, config) {
     parameters = Number(info["general.parameter_count"]);
   const small = bytes > 0 && bytes <= 12 * GiB && parameters > 0 && parameters <= 14e9;
   const completion = capabilities.includes("completion");
+  const vector = capabilities.includes("embedding") && !completion;
+  const ranking = capabilities.some(cap => ["rerank", "reranker", "ranking"].includes(cap)) && !completion;
   const reserved = id === key(config.autocomplete);
-  let group = capabilities.includes("embedding") && !completion ? "embedding" : "llm";
+  let group = "llm";
+  if (small && vector) group = "embedding";
+  if (small && ranking) group = "reranker";
   if (small && completion && (capabilities.includes("insert") || reserved)) group = "autocomplete";
   group = override.group ?? group;
   if (group === "autocomplete" && (!small || !completion))
     throw new PolicyError(409, "Autocomplete requires a verified small completion model");
-  // Only the selected model gets a dedicated lane. Other insert-capable models share the exclusive lane.
-  const protectedModel = reserved && group === "autocomplete";
+  const auxiliaryGroups = ["embedding", "reranker", "auxiliary", "autocomplete"];
+  // Large or ambiguous metadata is always charged to the single main lane.
+  const role = small && auxiliaryGroups.includes(group) ? group : "llm";
+  const protectedModel = reserved && role === "autocomplete" && Boolean(config.groups.autocomplete);
   const architecture = info["general.architecture"];
   const n = (field) => {
     const value = Number(info[architecture + "." + field]);
@@ -152,6 +167,9 @@ export function classify(tag, show, config) {
     bytes,
     parameters,
     group,
+    role,
+    format: tag.details?.format,
+    servingContext: show.servingContext || undefined,
     protected: protectedModel,
     pinned: protectedModel,
     displayName: override.displayName?.trim() || tag.name.split(":")[0].replace(/[-_]+/g, " "),
@@ -170,27 +188,36 @@ export function classify(tag, show, config) {
     valueLength: n("attention.value_length") || headSize,
   };
 }
-export function admit(
-  model,
-  host,
-  config,
-  { context = 0, resident, observed = 0, reservedBytes = 0 } = {},
-) {
-  if (resident && (!context || context <= (resident.context_length ?? 0))) return;
-  if (host.pressure !== "normal")
-    throw new PolicyError(503, `System memory pressure: ${host.pressure}`);
+// An upper bound for the backend's runner count, separate from memory admission.
+export function runnerLimit(total = os.totalmem()) {
+  return total <= 32 * GiB ? 4 : total <= 64 * GiB ? 6 : 8;
+}
+
+export function estimateMemory(model, { context = 0, operation, resident, observed = 0 } = {}) {
+  if (resident && (!context || context <= (resident.context_length ?? 0))) return 0;
   if (!(model.bytes > 0)) throw new PolicyError(503, "Model size unavailable");
-  const tokens = context || 8192;
+  const tokens = context || model.servingContext || Math.min(model.contextLength || 32768, 32768);
   const headWidth = model.heads * (model.keyLength + model.valueLength);
-  const kv = tokens * model.blocks * (headWidth || 2 * model.width) * 2;
-  if (!kv && context > 8192 && !observed)
+  const vectorWork = ["embedding", "reranker"].includes(operation ?? model.role);
+  const kv = vectorWork ? 0 :
+    tokens * model.blocks * (headWidth || 2 * model.width) * 2;
+  if (!kv && context > 8192 && !observed && !vectorWork)
     throw new PolicyError(503, "Insufficient metadata for this context length");
+  // Runtime telemetry can exceed the on-disk footprint and includes the actual
+  // runner allocation. Allow a separate overhead margin for a cold load.
   const estimate = Math.max(
     observed,
     model.bytes * 1.1 + Math.max(kv, model.bytes * 0.1, 256 * 1024 ** 2),
   );
-  const need =
-    Math.max(0, estimate - (resident?.size ?? 0)) + config.reserveGiB * GiB + reservedBytes;
+  return Math.max(0, estimate - (resident?.size ?? 0));
+}
+
+export function admit(model, host, config, options = {}) {
+  const extra = estimateMemory(model, options);
+  if (extra === 0) return;
+  if (host.pressure !== "normal")
+    throw new PolicyError(503, `System memory pressure: ${host.pressure}`);
+  const need = extra + config.reserveGiB * GiB + (options.reservedBytes ?? 0);
   if (!Number.isFinite(need) || !Number.isFinite(host.available))
     throw new PolicyError(503, "Cannot verify memory budget");
   if (need > host.available)
@@ -198,4 +225,11 @@ export function admit(
       507,
       `Insufficient memory: estimated ${(need / GiB).toFixed(1)} GiB including reserve, ${(host.available / GiB).toFixed(1)} GiB available`,
     );
+}
+
+export function evictionOrder(rows) {
+  const order = { auxiliary: 0, autocomplete: 0, embedding: 1, reranker: 1, llm: 2 };
+  const tier = entry => entry.protected ? 3 : (order[entry.role] ?? 2);
+  return [...rows].sort((a, b) =>
+    tier(a) - tier(b) || a.priority - b.priority || a.lastUsed - b.lastUsed);
 }

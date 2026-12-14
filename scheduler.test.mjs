@@ -11,6 +11,7 @@ const first = "chat:27b";
 const second = "new-model:30b";
 const embed = "embed:latest";
 const smallAlias = "completion-alias:latest";
+const auxiliary = "helper:latest";
 
 async function listen(t, server) {
   server.listen(0, "127.0.0.1");
@@ -22,7 +23,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function setup(t, { stalled = false, delayNewRunner = false, pressure = () => "normal", options = {} } = {}) {
+async function setup(t, { stalled = false, delayNewRunner = false, pressure = () => "normal", available = () => 120 * 1024 ** 3, options = {} } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
   let releaseOld;
@@ -42,7 +43,7 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
       if (req.url === "/api/version") return json({version:"fixture"});
       if (req.url === "/api/tags")
         return json({
-          models: [small, first, second, embed, smallAlias].map((name) => ({
+          models: [small, first, second, embed, smallAlias, auxiliary].map((name) => ({
             name,
             digest: name === smallAlias ? small : name,
             size: 1024 ** 3,
@@ -50,7 +51,7 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
         });
       if (req.url === "/api/ps") {
         if (initializing) res.statusCode = 503;
-        return json({ models: [...loaded].map((name) => ({ name })) });
+        return json({ models: [...loaded].map((name) => ({ name, size: 1024 ** 3 })) });
       }
       const pieces = [];
       for await (const chunk of req) pieces.push(chunk);
@@ -58,14 +59,14 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
       if (req.url === "/api/show")
         return json({
           capabilities: body.model === embed ? ["embedding"] : ["completion"],
-          model_info: { "general.parameter_count": body.model === small ? 7e9 : 27e9 },
+          model_info: { "general.parameter_count": [small, embed, smallAlias, auxiliary].includes(body.model) ? 7e9 : 27e9 },
         });
       if (req.url === "/api/generate" && body.keep_alive === 0 && !body.prompt) {
         events.push({ unload: body.model });
         if (!stalled) setTimeout(() => loaded.delete(body.model), 130);
         return json({ done_reason: "unload" });
       }
-      assert.ok(loaded.size < 2 || loaded.has(body.model));
+      assert.ok(!([first,second].includes(body.model) && [...loaded].some(name => [first,second].includes(name) && name !== body.model)));
       loaded.add(body.model);
       events.push({ body, models: [...loaded] });
       if (delayNewRunner && body.model === second) {
@@ -88,7 +89,7 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
     autocomplete: small,
     unloadTimeout: 250,
     ...options,
-    memory: async () => ({ available: 120 * 1024 ** 3, pressure: pressure() }),
+    memory: async () => ({ available: available(), total: 128 * 1024 ** 3, pressure: pressure() }),
     log() {},
   });
   const gateway = await listen(t, scheduler);
@@ -125,15 +126,15 @@ test("an unconfirmed unload blocks dispatch and autocomplete stays reserved", as
   assert.equal((await post("/api/generate", { model: small, keep_alive: 0 })).status, 409);
 });
 
-test("embedding uses the shared slot and yields it back before a queued chat", async (t) => {
+test("embedding and completion remain resident through a main-model switch", async (t) => {
   const { events, post } = await setup(t);
   assert.equal((await post("/v1/embeddings", { model: embed, input: "memory query" })).status, 200);
   assert.equal((await post("/api/chat", { model: second, messages: [] })).status, 200);
   assert.deepEqual(
     events.map(({ unload, body }) => unload ?? body.model),
-    [first, embed, embed, second],
+    [embed, first, second],
   );
-  assert.deepEqual(events.at(-1).models, [small, second]);
+  assert.deepEqual(events.at(-1).models, [small, embed, second]);
 });
 
 test("an uninstalled name cannot evict the active model", async (t) => {
@@ -189,9 +190,9 @@ test("concurrent first requests wait for the backend without replaying inference
   assert.equal(probes,2);
 });
 
-test("critical pressure releases a verified idle main model and preserves an active stream and completion", async t => {
+test("critical pressure does not interrupt a stream and releases completion last", async t => {
   let level = "normal";
-  const { post, loaded, releaseOld, maintain } = await setup(t, {pressure: () => level});
+  const { post, loaded, events, releaseOld, maintain } = await setup(t, {pressure: () => level});
   const stream = await post("/api/chat", {model: first, stream: true});
   level = "critical";
   await maintain();
@@ -200,22 +201,47 @@ test("critical pressure releases a verified idle main model and preserves an act
   await stream.text();
   await delay(10);
   await maintain();
-  assert.deepEqual([...loaded], [small]);
+  assert.deepEqual([...loaded], []);
+  assert.deepEqual(events.filter(row => row.unload).map(row => row.unload), [first, small]);
+  level = "normal";
+  await maintain();
+  for (let i = 0; i < 30 && !loaded.has(small); i++) await delay(10);
+  assert.ok(loaded.has(small));
 });
 
-test("mode takes precedence over caller duration, including OpenAI and a legacy main pin", async t => {
-  let config = { ...defaults(), autocomplete: small, models: { [first]: { pinned: true } } };
-  const store = { get: () => config, save: value => { config = value; } };
-  const { post, events, control } = await setup(t, { options: {store} });
-  for (const [mode, seconds] of [["eco",180],["balanced",900],["performance",-1]]) {
-    await control["POST /settings"]({ ...config, workMode: mode });
-    const res = await post("/v1/completions", { model: first, prompt: "hi", keep_alive: 0 });
-    await res.text();
-    assert.equal(res.status, 200);
-    assert.equal(events.at(-1).body.keep_alive, seconds);
-    await delay(5);
-  }
-  assert.equal((await post("/api/chat",{model:second})).status,200);
+for (const [mode, seconds] of [["eco", 180], ["balanced", 900], ["performance", -1]]) {
+  test(`${mode} controls per-model idle expiry, including OpenAI and legacy pin flags`, async t => {
+    let now = 1_000_000;
+    const config = { ...defaults(), workMode: mode, idleSeconds: seconds, autocomplete: small,
+      models: { [first]: { pinned: true } } };
+    const { post, loaded, events, maintain } = await setup(t, {
+      options: { store: { get: () => config }, clock: () => now },
+    });
+    const response = await post("/v1/embeddings", { model: embed, input: "test", keep_alive: 0 });
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(events.at(-1).body.keep_alive, -1);
+    await delay(10);
+    now += seconds > 0 ? seconds * 1000 : 1_800_000;
+    await maintain();
+    assert.deepEqual([...loaded], seconds > 0 ? [small] : [small, first, embed]);
+  });
+}
+
+test("a cold auxiliary request under a constrained real-memory reading prefers an idle low-priority helper", async t => {
+  const config = { ...defaults(), autocomplete: small, models: { [auxiliary]: { group: "auxiliary" } } };
+  let available = 120 * 1024 ** 3;
+  const { post, events, loaded } = await setup(t, { available: () => available,
+    options: { store: { get: () => config } } });
+  assert.equal((await post("/api/generate", { model: auxiliary, prompt: "fixture" })).status, 200);
+  available = 8.75 * 1024 ** 3;
+  const sampler = setInterval(() => {
+    if (events.some(event => event.unload === auxiliary)) available = 120 * 1024 ** 3;
+  }, 5);
+  try { assert.equal((await post("/api/embed", { model: embed, input: "fixture" })).status, 200); }
+  finally { clearInterval(sampler); }
+  assert.deepEqual(events.filter(event => event.unload).map(event => event.unload), [auxiliary]);
+  assert.deepEqual([...loaded], [small, first, embed]);
 });
 
 test("failed selection retains the prior configuration", async t => {

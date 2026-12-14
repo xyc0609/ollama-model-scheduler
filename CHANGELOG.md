@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0
+
+- Keep one main model and multiple verified lightweight models resident according to measured memory and pressure.
+- Apply independent idle deadlines to normal runners and restore the designated completion model when pressure clears.
+- Display live resident types, memory, priority, lifetime and release reasons.
+- Upgrade the Ollama LaunchAgent's runner and keep-alive settings with an original-service rollback.
+
 ## 2.0.2
 
 - Show confirmed model releases in grouped activity summaries.

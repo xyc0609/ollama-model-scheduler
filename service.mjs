@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Per-user launchd installation. In migration mode the existing backend stays running.
+// Per-user launchd installation and rollback of previous services.
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -12,7 +12,7 @@ import {
   chmodSync,
   constants,
 } from "node:fs";
-import { defaults, migrateSettings } from "./policy.mjs";
+import { defaults, migrateSettings, runnerLimit } from "./policy.mjs";
 import { settingsStore } from "./control.mjs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
@@ -30,7 +30,7 @@ const agents = join(homedir(), "Library/LaunchAgents");
 const label = "org.ollama-residency.manager" + (test ? "." + test : "");
 const domain = "gui/" + process.getuid();
 const statePath = join(root, "installation.json");
-const serviceVersion = 3;
+const serviceVersion = 4;
 const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
@@ -194,6 +194,16 @@ function safeRemoveJob(j) {
   if (live(j.id)) launch("bootout", domain + "/" + j.id);
   if (existsSync(jobPath(j))) unlinkSync(jobPath(j));
 }
+function restoreLegacyBackend(backup, expected) {
+  const saved = join(backup, "backend.plist");
+  const original = readFileSync(saved);
+  if (hash(original) !== expected) throw Error("Ollama backend backup checksum mismatch");
+  const path = file(legacy + "backend");
+  if (!existsSync(path)) copyFileSync(saved, path, constants.COPYFILE_EXCL);
+  if (hash(readFileSync(path)) !== expected) throw Error("Existing Ollama backend plist conflicts with backup");
+  if (!live(legacy + "backend")) launch("bootstrap", domain, path);
+}
+
 async function restore(s) {
   for (const j of s.jobs) {
     if (existsSync(jobPath(j)) && hash(readFileSync(jobPath(j))) !== j.hash)
@@ -201,8 +211,11 @@ async function restore(s) {
   }
   if (s.previous === "legacy" && hash(readFileSync(join(s.backup, "gateway.plist"))) !== s.legacyHash)
     throw Error("Backup checksum mismatch");
+  if (s.legacyBackendHash && hash(readFileSync(join(s.backup, "backend.plist"))) !== s.legacyBackendHash)
+    throw Error("Ollama backend backup checksum mismatch");
   for (const j of [...s.jobs].reverse()) safeRemoveJob(j);
   if (s.previous === "legacy") {
+    if (s.legacyBackendHash) restoreLegacyBackend(s.backup, s.legacyBackendHash);
     const f = file(legacy + "gateway");
     const original = readFileSync(join(s.backup, "gateway.plist"));
     if (hash(original) !== s.legacyHash) throw Error("Backup checksum mismatch");
@@ -309,6 +322,30 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
       /process\.env\.RESIDENCY_AUTOCOMPLETE\s*\?\?\s*"([^"]+)"/.exec(script)?.[1];
     if (selected) settingsStore(root).save({ ...defaults(), autocomplete: selected });
   }
+  const rollbackDir = prior?.backup ?? backup;
+  let legacyBackendHash = prior?.legacyBackendHash;
+  let legacyBackend = null;
+  let oldBackendPrefs = {};
+  const previousBackend = previousJobs.find(job => job.id === backend);
+  if (previousBackend) oldBackendPrefs = plist(jobPath(previousBackend)).EnvironmentVariables ?? {};
+  if (previous === "legacy" && !legacyBackendHash) {
+    const id = legacy + "backend";
+    const original = join(rollbackDir, "backend.plist");
+    const active = file(id);
+    const priorBytes = readFileSync(original);
+    if (!existsSync(active) || !readFileSync(active).equals(priorBytes) || !live(id) ||
+        up.length !== 1 || !launch("print", domain + "/" + id).split("\n")
+          .some(line => line.trim() === "pid = " + up[0]))
+      throw Error("Cannot verify ownership of the existing Ollama backend");
+    const definition = plist(active);
+    if (definition.Label !== id || definition.ProgramArguments?.[0] !== ollama ||
+        definition.ProgramArguments?.[1] !== "serve" ||
+        definition.EnvironmentVariables?.OLLAMA_HOST !== "127.0.0.1:" + b)
+      throw Error("Unexpected Ollama backend settings");
+    oldBackendPrefs = definition.EnvironmentVariables;
+    legacyBackendHash = hash(priorBytes);
+    legacyBackend = { id, hash: legacyBackendHash };
+  }
   const activator = startup.mode === "manual" ? null : installHelper("socket-launch", target =>
     run("/usr/bin/xcrun", ["clang", "-Os", "-Wall", "-Werror", join(src, "macos/activate.c"), "-o", target]));
   const observer = startup.mode !== "demand" ? null : installHelper("workspace-observer", target =>
@@ -316,11 +353,11 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   const privateJobs = join(backup, "jobs");
   mkdirSync(privateJobs, { mode: 0o700 });
   const entries = [];
-  if (previous !== "legacy")
-    entries.push([
+  entries.push([
       backend,
       [ollama, "serve"],
-      { OLLAMA_HOST: "127.0.0.1:" + b, OLLAMA_MAX_LOADED_MODELS: "2", OLLAMA_NO_CLOUD: "1",
+      { ...oldBackendPrefs, OLLAMA_HOST: "127.0.0.1:" + b,
+        OLLAMA_MAX_LOADED_MODELS: String(runnerLimit()), OLLAMA_KEEP_ALIVE: "-1", OLLAMA_NO_CLOUD: "1",
         ...(test && process.env.ORS_TEST_MODELS ? { OLLAMA_MODELS: process.env.ORS_TEST_MODELS } : {}) },
       startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
     ]);
@@ -330,7 +367,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     [...(activator ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
     { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b),
       RESIDENCY_STARTUP: startup.mode,
-      ...(previous !== "legacy" && startup.mode === "demand" ? { RESIDENCY_OWN_BACKEND: domain + "/" + backend } : {}) },
+      ...(startup.mode === "demand" ? { RESIDENCY_OWN_BACKEND: domain + "/" + backend } : {}) },
     startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
   ]);
   if (startup.mode === "demand")
@@ -341,15 +378,16 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   }));
   const s = {
     previous,
-    legacyHash,
+    legacyHash, legacyBackendHash,
     vendorLoginHeld: prior?.vendorLoginHeld ?? competingLogin(p),
-    backup: prior?.backup ?? backup,
+    backup: rollbackDir,
     port: p,
     backendPort: b,
     startup, version: serviceVersion,
     jobs: jobs.map((j) => ({ id: j.id, path: j.path, hash: hash(j.xml) })),
   };
   const removed = [], created = [];
+  let legacyBackendStopped = false;
   try {
     if (prior) {
       if (jobRunning(gateway)) {
@@ -377,9 +415,25 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
       for (let i = 0; i < 30 && listeners(p).length; i++) await delay(200);
       if (listeners(p).length) throw Error("Ollama did not release its port");
     }
-    // Reserve the gateway socket first. Cold requests wait for backend readiness.
-    const order = previous === "legacy" ? [...jobs].sort((a,b) => Number(b.id === gateway) - Number(a.id === gateway)) : jobs;
-    for (const j of order) {
+    if (legacyBackend) {
+      // The legacy backend has no request accounting for direct connections.
+      // The gateway is drained. Refuse migration when another client still
+      // holds an open connection to the old backend.
+      const owner = up[0];
+      const deadline = Date.now() + 6000;
+      while (true) {
+        const active = spawnSync("/usr/sbin/lsof",
+          ["-nP", "-a", "-p", owner, "-iTCP", "-sTCP:ESTABLISHED"], { encoding: "utf8" });
+        if (active.status === 1 && !active.stderr.trim()) break;
+        if (active.status !== 0 || Date.now() >= deadline)
+          throw Error("Existing Ollama backend has open connections; wait for active requests");
+        await delay(300);
+      }
+      safeRemoveJob(legacyBackend);
+      legacyBackendStopped = true;
+    }
+    // Register the backend before the gateway becomes visible to socket clients.
+    for (const j of jobs) {
       if (startup.mode === "manual" && !startManual) continue;
       if (j.id === gateway) await bootstrapGateway(j.id, jobPath(j), p, previous);
       else launch("bootstrap", domain, jobPath(j));
@@ -392,6 +446,8 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     if (prior) {
       for (const j of created.reverse()) safeRemoveJob({ ...j, hash: hash(j.xml) });
       atomic(statePath, prior);
+      if (legacyBackendStopped || (legacyBackend && !live(legacyBackend.id)))
+        restoreLegacyBackend(rollbackDir, legacyBackendHash);
       for (const j of removed.reverse()) {
         writeFileSync(jobPath(j), j.contents, { mode: 0o600, flag: "wx" });
         if (j.registered) launch("bootstrap", domain, jobPath(j));

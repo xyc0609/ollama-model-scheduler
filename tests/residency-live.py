@@ -49,15 +49,22 @@ def change(mode):
     config = ctl("status")["settings"]
     config.update(workMode=mode,autocomplete=small)
     ctl("settings",config)
-def wait_empty(timeout):
-    start=time.monotonic()
-    while time.monotonic()-start < timeout:
-        current=residents()
+def wait_empty(mode, seconds):
+    deadline = time.time() + seconds + 40
+    while time.time() < deadline:
+        current = residents()
         if main not in current:
             assert small in current
-            return round(time.monotonic()-start,2)
-        time.sleep(3)
-    raise RuntimeError("Main model did not actually expire")
+            events = ctl("status")["activity"]
+            last = next(r for r in reversed(events) if r["event"] == "finished" and r.get("model") == main.lower())
+            release = next(r for r in reversed(events) if r["event"] == "unloaded" and
+                           r.get("reason") == "idle-timeout" and main in r.get("models", []))
+            stamp = lambda row: datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+            elapsed = (stamp(release) - stamp(last)).total_seconds()
+            assert seconds - 1 <= elapsed <= seconds + 12, (mode, elapsed)
+            return round(elapsed, 2)
+        time.sleep(2)
+    raise RuntimeError(f"{mode} did not release the main model")
 
 command("node",str(service),"install",str(front),str(back),"login")
 try:
@@ -71,15 +78,9 @@ try:
     assert native_lease>86400 and set(residents())=={small,second}
     change("eco")
     infer(main,True,-1)
-    seconds=lease(main)
-    output(eco_seconds=round(seconds))
-    assert 160<seconds<=181
-    output(eco_released_after_s=wait_empty(210))
+    output(eco_released_after_s=wait_empty("eco", 180))
     change("balanced")
     infer(main,False,0)
-    seconds=lease(main)
-    output(balanced_openai_seconds=round(seconds))
-    assert 865<seconds<=901
-    output(balanced_released_after_s=wait_empty(940), remaining=list(residents()))
+    output(balanced_released_after_s=wait_empty("balanced", 900), remaining=list(residents()))
 finally:
     command("node",str(service),"remove")
