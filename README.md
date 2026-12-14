@@ -1,23 +1,29 @@
-# Ollama Residency Scheduler 2.0.1
+# Ollama Residency Scheduler 2.1.3
 
 [简体中文](README.zh-CN.md)
 
 A native Mac app for sharing local AI between your everyday tools. Choose how long AI stays ready and when the service starts. Existing Ollama and OpenAI-compatible clients can keep using their current local address.
 
-![The English dark Home window showing system memory usage and local model status](docs/home-en.png)
+[Download the Apple Silicon installer](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v2.1.3)
 
 ## Getting started
 
 1. On an Apple Silicon Mac running macOS 14 or later, install Ollama.app in Applications, Node.js 22 or later and at least one Ollama model. The disk image contains the manager and its service helpers. Node, Ollama and model weights are installed separately.
 2. Open the arm64 disk image and drag **Ollama Residency Scheduler.app** into Applications. Open Settings and select a startup method. Choose **Enable AI service** when existing clients are idle. An older registered service offers an in-app upgrade.
 3. Start with **Balanced**. Under **Models**, expand a model to edit its name, purpose or classification. To keep a dedicated coding model ready, select an eligible installed model in its editor. A fresh installation starts with no dedicated selection.
-4. Use your AI apps normally. Home separates main and completion models and reports system memory in decimal GB. Closing the manager leaves the service independent. **Activity** shows local times, filters and expandable request details.
+4. Use your AI apps normally. Home shows currently resident models in descending order of runtime memory and reports system memory in decimal GB. Closing the manager leaves the service independent. **Activity** shows release reasons, local times, filters and expandable request details.
 
-| Work mode | Main model after its last task |
+## Model residency
+
+One main model can share memory with several lightweight models, such as BGE embeddings and a dedicated code completion model. When another main model is requested, the scheduler lets active work finish and confirms the old main model has unloaded before starting the new one. It keeps auxiliary models resident when memory permits.
+
+The scheduler considers macOS memory pressure, model weights, context and a system reserve. When space runs short, it releases idle general-purpose helpers first, then embeddings and rerankers, then the main model. The dedicated completion model is released only as a last resort under critical pressure and is warmed again when memory permits. Native reranking requires support from the installed Ollama version.
+
+| Work mode | Main and ordinary auxiliary models after their last task |
 |---|---|
 | Eco | Release after 3 minutes |
 | Balanced | Release after 15 minutes |
-| Performance | Keep ready until a switch or memory pressure |
+| Performance | Keep ready while memory permits. A main-model switch can release the previous main model. |
 
 Choose **Start at login** for a background service without a window, **Start manually** for explicit start and stop, or **Start on demand** and select associated apps. Any mode can be paired with any startup method. On demand, launchd owns the local socket and a small native observer watches the running application list. An API connection also wakes the service. After the last associated app exits and gateway work finishes, the service releases managed models and exits on an idle check (normally 60–90 seconds). The observer stays available. Separately owned Ollama services keep their own lifecycle.
 
@@ -36,4 +42,4 @@ node --test scheduler.test.mjs tests/policy.test.mjs
 bash scripts/build-macos.sh
 ```
 
-The app and DMG appear in `dist/`. Hardware and GUI checks and their limits appear in the [2.0.1 acceptance report](docs/validation.md#201-verification). See also the [architecture](docs/architecture.md), [client coverage](docs/compatibility.md), [open-source review](docs/research.zh-CN.md) and [changelog](CHANGELOG.md). MIT licensed.
+The app and DMG appear in `dist/`. See the [2.1.3 Home check](docs/validation.md#213-verification), [dynamic residency validation](docs/validation.md#210-verification), [architecture](docs/architecture.md), [client coverage](docs/compatibility.md) and [changelog](CHANGELOG.md). MIT licensed.

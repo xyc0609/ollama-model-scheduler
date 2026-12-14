@@ -1,5 +1,10 @@
 # Apple Silicon validation
 
+## 2.1.3 verification
+
+- The Apple Silicon app and DMG built successfully. The installed app opened with the existing settings and running service processes.
+- The running gateway reported Qwen2.5 Coder resident at 6.6 GB and Muse Glimmer previously released. Home showed only the resident completion model. The release event remained available in activity history.
+
 ## 2.1.0 verification
 
 Measured on Apple Silicon with 137.4 GB of unified memory, macOS 27.2.1 and Ollama 0.40.21.
