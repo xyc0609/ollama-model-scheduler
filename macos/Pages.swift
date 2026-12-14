@@ -70,8 +70,6 @@ struct Dashboard: View {
     }
     let mains = residents.filter { ($0.role ?? "llm") == "llm" }.count
     let total = residents.reduce(0) { $0 + $1.size }
-    let runningIDs = Set(residents.map { app.modelID($0.name) })
-    let transitions = (status.phases ?? [:]).keys.sorted().filter { !runningIDs.contains($0) }
     return GroupBox(en ? "Resident models" : "驻留模型") {
       VStack(alignment: .leading, spacing: 10) {
         if status.residencyFresh != false {
@@ -79,7 +77,7 @@ struct Dashboard: View {
             "主模型 \(mains) 个 · 辅助模型 \(residents.count - mains) 个 · \(gigabytes(total))")
             .font(.callout).foregroundStyle(.secondary)
         }
-        if residents.isEmpty && transitions.isEmpty {
+        if residents.isEmpty {
           Text(status.residencyFresh == false ? localized("unknown", en) :
             (en ? "No models currently loaded" : "当前没有驻留模型")).foregroundStyle(.secondary)
         }
@@ -97,32 +95,13 @@ struct Dashboard: View {
             Text(gigabytes(resident.size)).font(.callout.monospacedDigit()).fixedSize()
             ModelBadge(state: app.modelState(resident.name), en: en)
           }
-          if resident.id != residents.last?.id || !transitions.isEmpty {
+          if resident.id != residents.last?.id {
             residentDivider
           }
-        }
-        ForEach(transitions, id: \.self) { id in
-          HStack {
-            Text(app.title(for: id)).font(.headline)
-            Spacer()
-            ModelBadge(state: app.modelState(id), en: en)
-          }
-          if id != transitions.last { residentDivider }
         }
         if status.settings.autocomplete.isEmpty {
           Text(en ? "You can designate a completion model in Models." : "可在「模型」中指定优先常驻的补全模型。")
             .font(.callout).foregroundStyle(.secondary)
-        }
-        if let release = status.activity.last(where: { $0.event == "unloaded" }),
-           let names = release.models, let reason = release.reason {
-          let idle = reason == "idle-timeout"
-          let visible = idle ? names.filter { app.modelState($0) == "cold" } : names
-          if !visible.isEmpty {
-            let label = idle ? (en ? "On standby" : "待命中") : localized(reason, en)
-            Label(visible.map(app.title(for:)).joined(separator: ", ") + " · " + label,
-                  systemImage: idle ? "clock" : "arrow.up.circle")
-              .font(.callout).foregroundStyle(.secondary)
-          }
         }
       }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
     }

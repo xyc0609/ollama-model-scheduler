@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.3
+
+- Show only models currently resident in Ollama on Home. Release history remains in Activity.
+
 ## 2.1.2
 
 - Sort resident models on Home by runtime memory use, largest first.
