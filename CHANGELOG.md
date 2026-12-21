@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — Intelligent Scheduling
+
+- Dispatch verified warm runners across five task lanes. Serialize allocation changes and retain the one-main invariant.
+- Protect active work during memory reclamation. Add native pressure notifications, bounded allocation recovery and completion recovery after pressure stabilizes.
+- Learn bounded, local memory profiles by model digest, quantization, context and backend configuration. Support per-model idle and retention rules.
+- Show running and waiting tasks alongside live residency. Add model forecasts and grouped scheduling events.
+- Diagnose the service with a redacted local export and check GitHub Releases from Settings.
+
 ## 2.1.3
 
 - Show only models currently resident in Ollama on Home. Release history remains in Activity.

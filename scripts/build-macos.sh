@@ -11,13 +11,23 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/cache"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 # CLT 27.2 does not ship the new SwiftUI StateMacro plugin. The 26 SDK provides the property wrapper.
 if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; fi
-xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/Manager.swift macos/Pages.swift macos/Memory.swift macos/Components.swift -o "$app/Contents/MacOS/ResidencyManager"
+xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/Manager.swift macos/Pages.swift macos/Memory.swift macos/Components.swift macos/Support.swift -o "$app/Contents/MacOS/ResidencyManager"
 mkdir -p "$app/Contents/Helpers"
 xcrun swiftc -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/WorkspaceObserver.swift -o "$app/Contents/Helpers/workspace-observer"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/Helpers/workspace-observer"
 xcrun clang -Os -Wall -Werror -target arm64-apple-macos14.0 -isysroot "$sdk" macos/activate.c -o "$app/Contents/Helpers/socket-launch"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/Helpers/socket-launch"
-cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs LICENSE "$app/Contents/Resources/"
+node_path="$(node -p 'process.execPath')"
+node_headers="${NODE_HEADERS:-$(dirname "$(dirname "$node_path")")/include/node}"
+if [[ -f "$node_headers/node_api.h" ]]; then
+  monitor="$app/Contents/Resources/memory-monitor.node"
+  xcrun clang -Os -Wall -Wextra -Werror -bundle -undefined dynamic_lookup \
+    -target arm64-apple-macos14.0 -isysroot "$sdk" -I "$node_headers" macos/memory-monitor.c -o "$monitor"
+  codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$monitor"
+else
+  echo "Node-API headers unavailable. The gateway will use adaptive memory sampling."
+fi
+cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs profiles.mjs layouts.mjs LICENSE "$app/Contents/Resources/"
 cp macos/AppIcon.icns "$app/Contents/Resources/"
 cp macos/Info.plist "$app/Contents/Info.plist"
 xattr -cr "$app"

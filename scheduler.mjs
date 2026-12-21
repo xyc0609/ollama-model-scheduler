@@ -12,12 +12,14 @@ import {
   defaults,
   key as modelKey,
   classify, validate,
-  admit, estimateMemory, evictionOrder, runnerLimit, GiB,
-  macMemory,
+  admit, estimateMemory, predictedMemory, evictionOrder, runnerLimit, idleSeconds, GiB,
+  macMemory, watchMemory,
   PolicyError as RequestError,
 } from "./policy.mjs";
 import { modelQueue } from "./queue.mjs";
-import { settingsStore, controlServer, activityLog } from "./control.mjs";
+import { settingsStore, controlServer, activityLog, allocationGuard } from "./control.mjs";
+import { modelProfiles, profileKey } from "./profiles.mjs";
+import { localAttentionLayout } from "./layouts.mjs";
 import { pathToFileURL } from "node:url";
 
 const inference = new Set([
@@ -34,6 +36,10 @@ const inference = new Set([
   "/v1/rerank",
 ]);
 const embeddingRoutes = new Set(["/api/embed", "/api/embeddings", "/v1/embeddings"]);
+const catalogueWrites = new Set(["/api/pull", "/api/create", "/api/copy", "/api/delete"]);
+const qualifiedBackends = new Set(["0.40.22"]);
+const runnerOptions = ["num_ctx", "num_batch", "num_gpu", "main_gpu", "use_mmap", "num_thread", "draft_num_predict"];
+const warmHeadroom = GiB / 4;
 function workload(route) {
   if (embeddingRoutes.has(route)) return "embedding";
   if (route.endsWith("/rerank")) return "reranker";
@@ -110,8 +116,7 @@ function prepareHeaders(headers, { decoded = false, json = false } = {}) {
 
 // Probe only the read-only version endpoint. Never replay an inference request.
 function startupGate(upstream, wake) {
-  let ready = false;
-  let pending;
+  let version, pending, retryAt = 0;
   async function probe() {
     const until = Date.now() + 20000;
     let wait = 150, nextWake = 0;
@@ -121,26 +126,32 @@ function startupGate(upstream, wake) {
         const response = await fetch(upstream + "/api/version", {
           signal: AbortSignal.timeout(1000), redirect: "error",
         });
-        if (response.ok && typeof (await response.json()).version === "string") {
-          ready = true;
-          return;
+        if (response.ok) {
+          const data = await response.json();
+          if (typeof data.version === "string") {
+            version = data.version;
+            return;
+          }
         }
         await response.body?.cancel();
       } catch { /* launchd starts independent processes in either order */ }
       await delay(wait);
       wait = Math.min(wait * 2, 1000);
     }
+    retryAt = Date.now() + 5000;
     throw new RequestError(503, "Ollama did not become ready within 20 seconds");
   }
   return {
     async wait(signal) {
-      if (!ready) {
+      if (!version) {
+        if (Date.now() < retryAt) throw new RequestError(503, "Ollama is reconnecting");
         pending ??= probe().finally(() => { pending = undefined; });
         await pending;
       }
       signal.throwIfAborted();
     },
-    reset() { ready = false; },
+    version: () => version,
+    reset() { version = undefined; },
   };
 }
 
@@ -155,18 +166,24 @@ export function createScheduler({
   demandState,
   onIdle,
   idleDebounce = 60_000,
-  maintenanceInterval = 5_000,
+  maintenanceInterval = 30_000,
   clock = Date.now,
   wakeBackend,
+  subscribeMemory,
+  recoveryDelay = 12_000,
+  backendConfig = {},
+  supportsParallel = version => qualifiedBackends.has(version),
+  profilePath,
+  loadGuard,
+  backendProcess,
 }) {
   const startup = startupGate(upstream, wakeBackend);
-  const lane = modelQueue(),
-    completionLane = modelQueue(),
-    history = journal?.previous() ?? [],
-    metadata = new Map(),
-    peaks = new Map();
-  let switchingSmall = null,
-    publicBase,
+  const history = journal?.previous() ?? [], metadata = new Map();
+  const profiles = modelProfiles(profilePath);
+  const queue = modelQueue({ plan: planTask, clock, onWait: job => {
+    event("waiting", { model: job.currentModel.name, requestId: job.requestId, reason: job.waitReason });
+  } });
+  let publicBase,
     requestBodies = 0,
     outstandingBytes = 0,
     activeRequests = 0,
@@ -174,11 +191,22 @@ export function createScheduler({
   const leases = new Map();
   const recent = new Map();
   const kinds = new Map();
+  const signatures = new Map(), assignments = new Set(), cooledUntil = new Map();
   const nativeRoutes = new Map();
   const phases = new Map();
+  let budget = { total: 0, available: 0, pressure: "unknown" };
+  let recoveringUntil = 0, warned = false, pressurePoint, pressureReleaseAt = 0;
+  let allocation, uncertainLoad = loadGuard?.read(), serialUntil = 0, failures = 0, lastConnection = "unknown";
+  let catalog, catalogAt = 0, catalogPending, catalogRevision = 0, changesInFlight = 0;
+  let gate = Promise.resolve();
+  function withResources(action) {
+    const next = gate.then(action);
+    gate = next.catch(() => {});
+    return next;
+  }
   let lastUse = clock(), maintenance = false, retryPinAt = 0;
   let startupProblem = null, initializing = false, changingSettings = false;
-  let idleRelease, configurationBarrier;
+  let idleRelease, configurationBarrier, closed = false;
   const localModelToken = randomUUID();
   const event = (type, fields = {}) => {
     const row = { at: new Date().toISOString(), event: type, ...fields };
@@ -191,7 +219,7 @@ export function createScheduler({
     }
   };
   function busy() {
-    return Boolean(lane.status().active || completionLane.status().active);
+    return assignments.size > 0 || queue.waiting().length > 0;
   }
 
   for (const row of history) {
@@ -233,15 +261,63 @@ export function createScheduler({
       // Repeat only read-only inventory, never inference or unload operations.
       const transient = ["ECONNRESET","ECONNREFUSED","UND_ERR_SOCKET","EPIPE"].includes(error.cause?.code);
       if (!transient || signal?.aborted || !["/api/tags","/api/show","/api/ps"].includes(path)) throw error;
-      startup.reset();
-      nativeRoutes.clear();
-      await startup.wait(signal ?? AbortSignal.timeout(20000));
+      disconnected(error);
+      await reconnect(signal ?? AbortSignal.timeout(20000));
       return nativeOnce(path,signal,body,timeout);
     }
   }
+  function disconnected(error) {
+    if (error?.cause?.code === "ECONNREFUSED" && uncertainLoad) uncertainLoad.sawDisconnect = true;
+    if (lastConnection === "down") return;
+    lastConnection = "down";
+    signatures.clear();
+    metadata.clear();
+    snapshotAt = -Infinity;
+    startup.reset();
+    nativeRoutes.clear();
+    invalidateCatalogue();
+  }
+  async function reconnect(signal) {
+    disconnected();
+    await waitBackend(signal);
+  }
+  async function waitBackend(signal) {
+    try { await startup.wait(signal); }
+    catch (error) {
+      if (!signal.aborted) disconnected(error);
+      throw error;
+    }
+    if (lastConnection === "down") {
+      event("recovered", { reason: "backend-reconnected" });
+    }
+    lastConnection = "up";
+  }
+  function invalidateCatalogue() {
+    catalog = catalogPending = undefined;
+    catalogRevision++;
+    snapshotAt = -Infinity;
+  }
   async function inventory(signal) {
-    const { models } = await native("/api/tags", signal);
-    if (!Array.isArray(models)) throw new RequestError(503, "Invalid installed model inventory");
+    signal?.throwIfAborted();
+    if (catalog && clock() - catalogAt < 2000) return catalog;
+    if (!catalogPending) {
+      const revision = catalogRevision;
+      const read = native("/api/tags", undefined, undefined, 2000).then(({models}) => {
+        if (!Array.isArray(models)) throw new RequestError(503, "Invalid installed model inventory");
+        if (revision === catalogRevision) {
+          catalog = models;
+          catalogAt = clock();
+          const updated = new Set(models.map(tag => modelKey(tag.name)));
+          for (const id of metadata.keys()) if (!updated.has(id)) metadata.delete(id);
+        }
+        return models;
+      }).finally(() => {
+        if (catalogPending === read) catalogPending = undefined;
+      });
+      catalogPending = read;
+    }
+    const models = await catalogPending;
+    signal?.throwIfAborted();
     return models;
   }
   async function metadataFor(tag, signal) {
@@ -255,14 +331,18 @@ export function createScheduler({
           capabilities: show.capabilities, model_info: show.model_info,
           weight: /^FROM [^\n]*?(sha256[-:][a-f0-9]{64})\s*$/im.exec(show.modelfile ?? "")?.[1],
           parent: show.details?.parent_model,
-          servingContext: Number(show.serving_context_length) ||
+          attentionLayout: backendConfig.managed && qualifiedBackends.has(startup.version()) ?
+            localAttentionLayout(backendConfig.modelsDirectory || join(homedir(), ".ollama/models"), tag) : undefined,
+          servingContext: Number(show.serving_context_length ?? show.details?.context_length) ||
             Number(/^num_ctx\s+(\d+)/m.exec(show.parameters ?? "")?.[1]),
         },
       };
-      // Keep only scalar metadata; tokenizer arrays can be large.
+      // Only the bounded per-layer KV layout is useful among metadata arrays.
       cached.show.model_info = Object.fromEntries(
         Object.entries(show.model_info ?? {}).filter(
-          ([, v]) => typeof v === "number" || (typeof v === "string" && v.length < 128),
+          ([k, v]) => typeof v === "number" || (typeof v === "string" && v.length < 128) ||
+            (k.endsWith(".attention.head_count_kv") && Array.isArray(v) && v.length <= 256 &&
+              v.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 65536)),
         ),
       );
       metadata.set(id, cached);
@@ -274,20 +354,21 @@ export function createScheduler({
     kinds.set(modelKey(tag.name), model);
     return model;
   }
-  let lastResidents = [], sample = 0, appliedSample = 0;
+  let lastResidents = [], sample = 0, appliedSample = 0, snapshotAt = -Infinity;
   const nameOf = row => row.name ?? row.model;
   async function snapshot(signal, timeout) {
     const reading = ++sample;
     const { models } = await native("/api/ps", signal, undefined, timeout);
-    if (!Array.isArray(models)) throw new RequestError(503, "Invalid residency list");
+    if (!Array.isArray(models) || models.some(row => typeof nameOf(row) !== "string"))
+      throw new RequestError(503, "Invalid residency list");
     if (reading < appliedSample) return lastResidents;
     appliedSample = reading;
     const current = new Set();
     for (const m of models) {
-      if (m.digest && m.size) peaks.set(m.digest, Math.max(peaks.get(m.digest) ?? 0, m.size));
       const id = modelKey(nameOf(m));
       current.add(id);
       if (leases.get(id)?.digest !== m.digest || !leases.has(id)) {
+        signatures.delete(id);
         const stored = recent.get(id);
         const now = clock();
         const previous = stored && stored.digest === m.digest &&
@@ -302,10 +383,12 @@ export function createScheduler({
       if (current.has(id) || phases.get(id) === "releasing") continue;
       leases.delete(id);
       recent.delete(id);
+      signatures.delete(id);
       if (kinds.get(id)?.protected) retryPinAt = 0;
       event("unloaded", { models: [entry.name], reason: "backend-release" });
     }
     lastResidents = models;
+    snapshotAt = clock();
     return models;
   }
   const residents = async (signal) => (await snapshot(signal)).map(nameOf);
@@ -323,6 +406,8 @@ export function createScheduler({
       return {
         row, id, name: nameOf(row), role: model?.role ?? "llm",
         protected: model?.protected ?? false, priority: model?.priority ?? 4,
+        preferred: ["prefer", "always"].includes(model?.residency),
+        model,
         lastUsed: leases.get(id)?.lastUsed ?? clock(),
       };
     }));
@@ -333,13 +418,21 @@ export function createScheduler({
     return entries.map(entry => {
       if (!isSame(entry.row, pin)) return entry;
       kinds.set(entry.id, pin);
-      return { ...entry, role: pin.role, protected: true, priority: pin.priority };
+      return { ...entry, model: pin, role: pin.role, protected: true, priority: pin.priority };
     });
   }
 
-  async function unload(names, signal, requestId, reason = "manual-release") {
+  function inUse(row, except) {
+    return [...assignments].some(task => task !== except &&
+      (row === task.current || isSame(row, task.job.currentModel)));
+  }
+  async function unload(names, signal, requestId, reason = "manual-release", owner) {
     const targets = new Map(names.map(name => [modelKey(name), name]));
     if (!targets.size) return;
+    for (const row of lastResidents) {
+      if (targets.has(modelKey(nameOf(row))) && inUse(row, owner))
+        throw new RequestError(409, "Wait for active requests");
+    }
     for (const [id, name] of targets) {
       phases.set(id, "releasing");
       event("releasing", { model: name, requestId, reason });
@@ -358,6 +451,8 @@ export function createScheduler({
       for (const id of targets.keys()) {
         leases.delete(id);
         recent.delete(id);
+        signatures.delete(id);
+        if (["memory-pressure", "memory-budget"].includes(reason)) cooledUntil.set(id, clock() + 15_000);
       }
       event("unloaded", { models: [...targets.values()], remaining, requestId, reason });
     } finally {
@@ -365,26 +460,154 @@ export function createScheduler({
     }
   }
 
-  async function prepareResidency(model, tags, config, context, operation, signal, requestId) {
+  async function readBudget(fresh) {
+    let reading;
+    try { reading = await memory(fresh); }
+    catch { reading = { total: budget.total, available: 0, pressure: "unknown" }; }
+    if (!Number.isFinite(reading.available) || !["normal", "warning", "critical"].includes(reading.pressure))
+      reading = { ...reading, available: 0, pressure: "unknown" };
+    const now = clock();
+    if (!pressurePoint || now - pressurePoint.at > 60_000)
+      pressurePoint = { at: now, compressed: reading.compressed, swap: reading.swap };
+    // A historical swap total alone does not signal pressure. Use recent growth
+    // in both counters as an extra guard even before the kernel reports warning.
+    const paging = reading.swap - pressurePoint.swap >= GiB / 2 &&
+      reading.compressed - pressurePoint.compressed >= GiB;
+    const tight = reading.pressure !== "normal" || paging;
+    if (tight) {
+      if (!warned || budget.pressure !== reading.pressure)
+        event("pressure", { reason: reading.pressure === "unknown" ? "memory-unavailable" : "memory-pressure",
+          pressure: reading.pressure });
+      warned = true;
+      recoveringUntil = now + recoveryDelay;
+    } else if (warned && now >= recoveringUntil) {
+      warned = false;
+      event("recovered", { reason: "memory-recovered" });
+    }
+    budget = { ...reading, paging, recovering: !tight && warned };
+    return budget;
+  }
+
+  function backendProfile() {
+    const version = startup.version();
+    return version && JSON.stringify([version, backendConfig.fingerprint, backendConfig.context,
+      backendConfig.parallel, backendConfig.maxRunners, backendConfig.kvCache]);
+  }
+
+  function prediction(job) {
+    const { currentModel: model, requestedContext: context, operation } = job;
+    const defaultContext = backendConfig.context || (backendConfig.managed ? 262144 : 0);
+    const tokens = Math.min(context || model.servingContext || defaultContext || 32768, model.contextLength || Infinity);
+    const backend = backendProfile();
+    const id = profileKey(model, backend, tokens, job.signature, operation);
+    const observed = profiles.get(id);
+    return { id, backend, context, operation, defaultContext, parallel: backendConfig.parallel || 1,
+      batch: job.batch, observed: observed?.highWater, samples: observed?.samples };
+  }
+
+  function parallelMode() {
+    if (store.get().serial) return "manual-serial";
+    if (!supportsParallel(startup.version()) || backendConfig.maxRunners === 1) return "unsupported-backend";
+    if (serialUntil > clock()) return "backend-busy";
+    return "parallel";
+  }
+
+  async function planTask(job) {
+    return withResources(async () => {
+      const signal = job.waitSignal;
+      signal.throwIfAborted();
+      if (draining || closed) throw new RequestError(503, "Scheduler is preparing to stop");
+      if (changesInFlight || (initializing && !job.localOperation)) return { wait: "service-busy" };
+      if (allocation) return { wait: "model-preparing" };
+      const mode = parallelMode();
+      if (assignments.size && mode !== "parallel")
+        return { wait: mode, barrier: clock() - job.at >= 4000 };
+      if ([...assignments].some(task => task.job.lane === job.lane))
+        return { wait: "lane-busy" };
+      const previous = signatures.get(job.model);
+      // A qualified warm runner can use the very recent confirmed inventory of
+      // another task. Any operation that can change placement holds the gate.
+      const freshShared = assignments.size && previous && clock() - snapshotAt <= 100;
+      const running = freshShared ? lastResidents : await snapshot(signal, 900);
+      const current = running.find(row => modelKey(nameOf(row)) === job.model);
+      const verified = current && previous && previous.option === job.signature &&
+        previous.context === current.context_length && current.size > 0 &&
+        (!job.currentModel.digest || job.currentModel.digest === current.digest);
+      const warm = Boolean(!job.stop && verified && !job.media);
+      if (!warm && uncertainLoad) return { wait: "load-unconfirmed" };
+      if (assignments.size) {
+        if (current && inUse(current))
+          return { wait: "lane-busy", barrier: !warm && clock() - job.at >= 4000 };
+        if (!warm) return { wait: "waiting-for-idle", barrier: clock() - job.at >= 4000 };
+      }
+      const host = job.stop ? budget : await readBudget();
+      let reservation = 0;
+      if (!job.stop) {
+        if (warm) {
+          const estimate = predictedMemory(job.currentModel, {
+            ...prediction(job), context: current.context_length || job.requestedContext,
+          });
+          // MLX can grow a KV cache even when the runner and its configured
+          // context are unchanged. Reserve the predicted remaining footprint.
+          reservation = Math.max(warmHeadroom, estimate.peak - current.size);
+          const reserved = [...assignments].reduce((sum, assignment) => sum + assignment.reserved, 0);
+          const available = host.available - store.get().reserveGiB * GiB - reserved;
+          if (assignments.size && (host.pressure !== "normal" || host.paging || host.recovering || reservation > available))
+            return { wait: "memory-pressure" };
+          if (host.pressure === "critical") throw new RequestError(503, "System memory pressure: critical");
+          if (reservation > available && (host.pressure === "normal" || reservation > warmHeadroom))
+            throw new RequestError(507, "Insufficient memory for the resident model's runtime budget");
+        } else if (host.pressure !== "normal" || host.recovering || host.paging) {
+          throw new RequestError(503, "System memory pressure prevents model loading or reconfiguration");
+        } else if ((cooledUntil.get(job.model) ?? 0) > clock()) {
+          return { wait: "model-cooldown" };
+        }
+      }
+      signal.throwIfAborted();
+      const task = { job, current, warm, at: undefined, reserved: reservation };
+      assignments.add(task);
+      if (!warm) allocation = task;
+      scheduleMaintenance();
+      return { task, release() {
+        assignments.delete(task);
+        if (allocation === task) allocation = undefined;
+        scheduleMaintenance();
+      } };
+    });
+  }
+
+  async function prepareResidency(task, tags, config, signal) {
+    const { job } = task;
+    const { currentModel: model, requestId } = job;
     const running = await snapshot(signal);
     const entries = await runningDetails(running, tags, signal);
     const current = running.find(row => isSame(row, model));
     const conflicts = model.role === "llm" ?
       entries.filter(entry => entry.role === "llm" && entry.row !== current) : [];
-    const options = { context, operation, resident: current, observed: peaks.get(model.digest) };
+    // An inherited runner with unchanged defaults can be adopted serially. A
+    // changed launch signature is budgeted as a replacement before dispatch.
+    const compatible = current && !job.hasLaunchOptions &&
+      (!model.digest || current.digest === model.digest) && current.context_length > 0 &&
+      (!signatures.has(job.model) || signatures.get(job.model).option === job.signature);
+    const options = { ...prediction(job), resident: compatible ? current : undefined };
+    task.profile = options;
     const extra = estimateMemory(model, options);
+    task.reserved = extra;
     if (extra > 0) {
-      const host = await memory();
+      const host = await readBudget(true);
+      if (host.recovering || host.paging) throw new RequestError(503, "Memory pressure recovery is in progress");
+      task.hostPeak = host.used;
+      task.hostBefore = host.used;
       const selected = tags.find(tag => modelKey(tag.name) === modelKey(config.autocomplete));
       const warmPin = entries.find(entry => entry.protected);
       const selectedModel = selected && !warmPin && !model.protected ? await describe(selected, signal) : null;
-      const reserved = selectedModel?.protected ? estimateMemory(selectedModel) : 0;
+      const reserved = selectedModel?.protected ? estimateMemory(selectedModel, { defaultContext: backendConfig.context }) : 0;
       options.reservedBytes = reserved;
       const after = running.length - conflicts.length;
-      const ceiling = runnerLimit(host.total);
+      const ceiling = backendConfig.maxRunners || runnerLimit(host.total);
       const targetCount = after + Number(!current) + Number(reserved > 0);
       const candidates = evictionOrder(entries.filter(entry =>
-        entry.row !== current && !entry.protected && !conflicts.includes(entry)));
+        entry.row !== current && !entry.protected && !conflicts.includes(entry) && !inUse(entry.row, task)));
       // Plan before evicting. Ollama still makes its own allocations, so read
       // actual memory again after each confirmed release before dispatch.
       let capacity = host.available + conflicts.reduce((n, entry) => n + (entry.row.size ?? 0), 0);
@@ -401,11 +624,12 @@ export function createScheduler({
         capacity += candidates[required++].row.size ?? 0;
         count--;
       }
-      await unload(conflicts.map(entry => entry.name), signal, requestId, "main-switch");
+      await unload(conflicts.map(entry => entry.name), signal, requestId, "main-switch", task);
       let released = 0;
       while (true) {
-        const hostNow = conflicts.length || released ? await memory(true) : host;
+        const hostNow = conflicts.length || released ? await readBudget(true) : host;
         try {
+          if (hostNow.recovering || hostNow.paging) throw new RequestError(503, "Memory pressure recovery is in progress");
           admit(model, hostNow, config, options);
           if (targetCount - released <= ceiling) {
             event("admitted", { model: model.name, requestId, available: hostNow.available, pressure: hostNow.pressure });
@@ -416,12 +640,17 @@ export function createScheduler({
           if (error.status !== 507 || released >= candidates.length) throw error;
           if (hostNow.pressure !== "normal") throw error;
         }
-        await unload([candidates[released++].name], signal, requestId, "memory-budget");
+        await unload([candidates[released++].name], signal, requestId, "memory-budget", task);
       }
     } else {
-      await unload(conflicts.map(entry => entry.name), signal, requestId, "main-switch");
+      const host = await readBudget();
+      const estimate = predictedMemory(model, { ...options, context: current.context_length });
+      task.reserved = Math.max(warmHeadroom, estimate.peak - current.size);
+      if (task.reserved > host.available - config.reserveGiB * GiB)
+        throw new RequestError(507, "Insufficient memory for the resident model's runtime budget");
+      await unload(conflicts.map(entry => entry.name), signal, requestId, "main-switch", task);
     }
-    return { current, protectedRunner: entries.find(entry => entry.protected)?.row };
+    return current;
   }
 
   async function reconcileMains(signal) {
@@ -430,11 +659,36 @@ export function createScheduler({
     await unload(mains.slice(1).map(entry => entry.name), signal, undefined, "main-limit");
   }
 
+  function clearAllocationGuard() {
+    loadGuard?.clear();
+    uncertainLoad = undefined;
+  }
+
+  async function confirmInterruptedLoad() {
+    if (!uncertainLoad) return;
+    const previous = uncertainLoad;
+    const currentPID = await backendProcess?.();
+    if (previous.sawDisconnect || (previous.backendPID && currentPID && previous.backendPID !== currentPID)) {
+      await snapshot(undefined, 1500);
+      clearAllocationGuard();
+    } else {
+      const current = previous.name && (await snapshot(undefined, 1500)).find(row =>
+        modelKey(nameOf(row)) === modelKey(previous.name) && (!previous.digest || row.digest === previous.digest));
+      if (!current || inUse(current)) return;
+      const entries = await runningDetails([current], await inventory());
+      if (!entries.some(entry => entry.protected))
+        await unload([nameOf(current)], AbortSignal.timeout(unloadTimeout + 5000), undefined, "interrupted-load");
+      clearAllocationGuard();
+    }
+    startupProblem = null;
+    event("recovered", { reason: "load-reconciled" });
+  }
+
   async function checkRankingRoute(route, signal) {
     if (!nativeRoutes.has(route)) {
       // An empty request checks route availability without loading a runner.
       const response = await fetch(upstream + route, {
-        method: "POST", signal, redirect: "error",
+        method: "POST", signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]), redirect: "error",
         headers: { "content-type": "application/json" }, body: "{}",
       });
       const supported = ![404, 405, 501].includes(response.status);
@@ -445,7 +699,7 @@ export function createScheduler({
       throw new RequestError(501, "The installed Ollama version does not provide this reranking route");
   }
 
-  async function relay(req, res, target, signal, body, ready) {
+  async function relay(req, res, target, signal, body, ready, downstream = signal) {
     const response = await fetch(upstream + target, {
       method: req.method,
       headers: prepareHeaders(req.headers, { json: body !== undefined }),
@@ -458,12 +712,13 @@ export function createScheduler({
           : {}),
     });
     try {
-      if (response.ok && ready) await ready();
+      if (ready) await ready(response);
+      downstream.throwIfAborted();
       res.writeHead(
         response.status,
         Object.fromEntries(prepareHeaders(response.headers, { decoded: true })),
       );
-      if (response.body) await pipeline(Readable.fromWeb(response.body), res, { signal });
+      if (response.body) await pipeline(Readable.fromWeb(response.body), res, { signal: downstream });
       else res.end();
     } finally {
       if (response.body && !response.body.locked) await response.body.cancel();
@@ -498,7 +753,7 @@ export function createScheduler({
       const route = url.pathname.replace(/\/$/u, "") || "/";
       const target = route + url.search;
       if (activeRequests > 64) throw new RequestError(429, "Too many pending requests");
-      await startup.wait(signal);
+      await waitBackend(signal);
       if (req.method === "POST" && route.endsWith("/rerank")) await checkRankingRoute(route, signal);
       if (draining) throw new RequestError(503, "Scheduler is preparing to stop");
       if (
@@ -506,7 +761,20 @@ export function createScheduler({
         management.has(route) ||
         /^\/api\/blobs\/sha256:[a-f0-9]{64}$/u.test(route)
       ) {
-        await relay(req, res, target, signal);
+        const write = req.method === "POST" || req.method === "DELETE";
+        if (write && catalogueWrites.has(route)) {
+          await withResources(() => {
+            if (assignments.size || uncertainLoad || draining) throw new RequestError(409, "Wait for active requests");
+            changesInFlight++;
+            invalidateCatalogue();
+          });
+          try { await relay(req, res, target, signal); }
+          finally {
+            changesInFlight--;
+            invalidateCatalogue();
+            queue.wake();
+          }
+        } else await relay(req, res, target, signal);
         return;
       }
       if (req.method !== "POST" || !inference.has(route))
@@ -528,137 +796,168 @@ export function createScheduler({
       });
       if (typeof body?.model !== "string" || !body.model.trim())
         throw new RequestError(400, "Ollama model is required");
-      requestModel = modelKey(body.model);
-      let requested = requestModel;
-      const stop = isUnload(route, body), cfg = store.get();
-      if (cfg.autocomplete && requested !== modelKey(cfg.autocomplete)) {
-        const preflight = await inventory(signal);
-        const alias = preflight.find(t => modelKey(t.name) === requested);
-        const dedicated = preflight.find(t => modelKey(t.name) === modelKey(cfg.autocomplete));
-        // Equal manifest digests include model configuration. Shared weight blobs alone do not.
-        if (alias?.digest && alias.digest === dedicated?.digest && (await describe(dedicated, signal)).protected) {
+      const submitted = performance.now();
+      const tags = await inventory(signal);
+      const matched = tags.find(tag => modelKey(tag.name) === modelKey(body.model));
+      if (!matched) throw new RequestError(404, "Requested Ollama model is not installed");
+      requestModel = matched.name;
+      const stop = isUnload(route, body);
+      const cfg = store.get();
+      let model = await describe(matched, signal);
+      const dedicated = cfg.autocomplete && tags.find(tag => modelKey(tag.name) === modelKey(cfg.autocomplete));
+      // Equal manifest digests include model settings. Shared weights alone do not.
+      if (dedicated && matched.digest && matched.digest === dedicated.digest &&
+          modelKey(matched.name) !== modelKey(dedicated.name)) {
+        const selected = await describe(dedicated, signal);
+        if (selected.protected) {
           if (stop) throw new RequestError(409, "The autocomplete model is reserved");
-          if (!cfg.groups[(await describe(alias, signal)).group]) throw new RequestError(409, "Model group is disabled");
-          requested = modelKey(dedicated.name);
+          if (!cfg.groups[model.group]) throw new RequestError(409, "Model group is disabled");
+          model = selected;
           body.model = dedicated.name;
         }
       }
-      const priority = cfg.models[requestModel]?.priority ?? 4,
-        timeout = cfg.queueTimeoutSeconds * 1000;
-      const start = performance.now();
-      const submit = (queue, fn) => {
-        if (queue.status().active) event("waiting", { model: requested, requestId });
-        return queue.submit(requested, priority, timeout, signal, fn);
-      };
-      const ctx = Number(body.options?.num_ctx ?? 0);
-      if (!Number.isSafeInteger(ctx) || ctx < 0)
-        throw new RequestError(400, "Invalid context length");
-      const relayBody = () => relay(req, res, target, signal, body);
-      const run = async () => {
-        const tags = await inventory(signal),
-          tag = tags.find((t) => modelKey(t.name) === requested);
-        if (!tag) throw new RequestError(404, "Requested Ollama model is not installed");
-        const model = await describe(tag, signal);
-        if (model.protected && stop)
-          throw new RequestError(409, "The autocomplete model is reserved");
-        if (!stop && !(cfg.groups[model.group] ?? 1))
-          throw new RequestError(409, "Model group is disabled");
+      if (model.protected && stop) throw new RequestError(409, "The autocomplete model is reserved");
+      if (!stop && !cfg.groups[model.group]) throw new RequestError(409, "Model group is disabled");
+
+      const operation = workload(route);
+      const requestedContext = Number(body.options?.num_ctx ?? 0);
+      const batch = Number(body.options?.num_batch ?? 0);
+      if (!Number.isSafeInteger(requestedContext) || requestedContext < 0 ||
+          !Number.isSafeInteger(batch) || batch < 0)
+        throw new RequestError(400, "Invalid context length or batch size");
+      const launchOptions = runnerOptions.filter(option => body.options?.[option] !== undefined)
+        .map(option => [option, body.options[option]]);
+      const signature = JSON.stringify([operation, body.runner ?? null, body.shift ?? null, launchOptions]);
+      const hasLaunchOptions = launchOptions.length > 0 || body.runner !== undefined || body.shift !== undefined;
+      const lane = model.role;
+      const media = Boolean(body.images?.length || body.videos?.length ||
+        (Array.isArray(body.messages) && body.messages.some(message =>
+          message?.images?.length || Array.isArray(message?.content))) ||
+        Array.isArray(body.input) && (body.input.length > 8 || charged > 512 * 1024));
+      const fields = { currentModel: model, requestId, lane, operation, requestedContext, batch, signature,
+        hasLaunchOptions, media, stop, localOperation };
+      const priority = (cfg.models[modelKey(requestModel)]?.priority ?? 4) + (lane === "autocomplete" ? 4 : 0);
+      await queue.submit(modelKey(model.name), priority, cfg.queueTimeoutSeconds * 1000, signal, async ({ task }) => {
+        const job = task.job;
+        // A registry write may have completed while the request was queued.
+        const latest = await inventory(signal);
+        if (!latest.some(tag => modelKey(tag.name) === job.model && tag.digest === model.digest))
+          throw new RequestError(409, "Model changed while queued; send a new request");
         if (stop) {
           const actual = (await snapshot(signal)).find(row => isSame(row, model));
           if (actual) {
-            const current = kinds.get(modelKey(nameOf(actual)));
-            if (current?.protected) throw new RequestError(409, "The autocomplete model is reserved");
-            await unload([nameOf(actual)], signal, requestId);
+            const pin = dedicated && await describe(dedicated, signal);
+            if (pin?.protected && isSame(actual, pin))
+              throw new RequestError(409, "The autocomplete model is reserved");
+            await unload([nameOf(actual)], AbortSignal.timeout(unloadTimeout + 5000), requestId, "manual-release", task);
           }
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ model: tag.name, done: true, done_reason: "unload" }));
+          res.end(JSON.stringify({ model: model.name, done: true, done_reason: "unload" }));
           return;
         }
-        const switchAt = performance.now();
-        const { current, protectedRunner } = await prepareResidency(model, tags, cfg, ctx, workload(route), signal, requestId);
+        const loadingAt = performance.now();
+        let current = task.current;
+        if (!task.warm) {
+          current = await prepareResidency(task, latest, cfg, AbortSignal.timeout(unloadTimeout + 10000));
+          if (!current || hasLaunchOptions) {
+            phases.set(job.model, "loading");
+            event("loading", { model: model.name, requestId });
+          }
+        }
         signal.throwIfAborted();
-        // Ollama's OpenAI embedding adapter drops keep_alive. The managed
-        // backend defaults to an open lease, and the gateway times all roles.
         body.keep_alive = -1;
-        if (!current) {
-          phases.set(requested, "loading");
-          event("loading", { model: tag.name, requestId });
-        }
-        event("dispatch", { model: tag.name, group: model.role, operation: workload(route), requestId,
-          waitMs: Math.round(performance.now() - start) });
-        switchingSmall = protectedRunner && !model.protected ?
-          { name: modelKey(nameOf(protectedRunner)), context: protectedRunner.context_length ?? 0 } : null;
-        let actualID = current && modelKey(nameOf(current));
+        task.at = clock();
+        event("dispatch", { model: model.name, group: lane, operation, requestId,
+          waitMs: Math.round(performance.now() - submitted) });
+        if ([...assignments].some(other => other !== task && other.at !== undefined))
+          event("parallel", { model: model.name, requestId });
+        let actual = current, answered = false, failed = false, guard, marked = false;
+        // A cold client disconnect stops delivery immediately. Keep the single
+        // allocation reservation until Ollama answers, then cancel its stream.
+        const upstreamSignal = task.warm ? signal : AbortSignal.timeout(240_000);
         try {
-          await relay(req, res, target, signal, body, async () => {
-            const running = current ? [current] : await snapshot(signal);
-            const actual = running.find(row => isSame(row, model));
-            if (!actual) throw new RequestError(503, "Ollama did not confirm model load");
-            actualID = modelKey(nameOf(actual));
+          if (!task.warm) {
+            guard = { name: model.name, digest: model.digest, backendPID: await backendProcess?.() };
+            signal.throwIfAborted();
+            loadGuard?.mark(guard);
+            marked = true;
+          }
+          await relay(req, res, target, upstreamSignal, body, async response => {
+            answered = true;
+            if (!response.ok) {
+              failed = true;
+              if ([429, 503].includes(response.status) && assignments.size > 1) {
+                serialUntil = clock() + 60_000;
+                event("fallback", { requestId, reason: "backend-busy" });
+              }
+              if (marked) { clearAllocationGuard(); marked = false; }
+              return;
+            }
+            if (!task.warm) {
+              actual = (await snapshot(undefined, 2500)).find(row => isSame(row, model));
+              if (!actual) throw new RequestError(503, "Ollama did not confirm model load");
+              if (marked) { clearAllocationGuard(); marked = false; }
+              const id = modelKey(nameOf(actual));
+              signatures.set(id, { option: signature, context: actual.context_length });
+              if (!current || phases.has(job.model)) {
+                const observedHost = await readBudget(true);
+                task.hostPeak = Math.max(task.hostPeak ?? 0, observedHost.used ?? 0);
+                event("resident-ready", { model: nameOf(actual), digest: actual.digest, group: lane, requestId,
+                  elapsedMs: Math.round(performance.now() - loadingAt), since: leases.get(id)?.since });
+              }
+              task.loadMs = (!current || phases.has(job.model)) ? Math.round(performance.now() - loadingAt) : undefined;
+              const observedOptions = { ...task.profile, context: actual.context_length || job.requestedContext };
+              task.reserved = Math.max(warmHeadroom, predictedMemory(model, observedOptions).peak - actual.size);
+              allocation = undefined;
+              phases.delete(job.model);
+              queue.wake();
+            }
             confirmedModel = nameOf(actual);
-            if (!current) {
-              const lease = leases.get(actualID);
-              event("resident-ready", {
-                model: nameOf(actual), digest: actual.digest, group: model.role, requestId,
-                elapsedMs: Math.round(performance.now() - switchAt),
-                since: lease?.since,
-              });
-            }
-            if (protectedRunner && !current && !running.some(row =>
-              modelKey(nameOf(row)) === modelKey(nameOf(protectedRunner)))) retryPinAt = 0;
-            phases.delete(requested);
-          });
+          }, signal);
+        } catch (error) {
+          failed = !signal.aborted || (!task.warm && !answered);
+          if (marked) {
+            uncertainLoad = guard;
+            if (error.cause?.code === "ECONNREFUSED") uncertainLoad.sawDisconnect = true;
+            startupProblem = "load-unconfirmed";
+          }
+          throw error;
         } finally {
-          phases.delete(requested);
-          switchingSmall = null;
-          const lease = actualID && leases.get(actualID);
-          if (lease) lease.lastUsed = clock();
-        }
-      };
-      if (requested === modelKey(cfg.autocomplete) && !stop) {
-        await submit(completionLane, async () => {
-          // An already verified runner can complete while Ollama blocks inventory during a load.
-          const duringSwitch = () => switchingSmall?.name === requested && cfg.groups.autocomplete;
-          const serveWarm = async () => {
-            body.keep_alive = -1;
-            await relayBody();
-            const lease = leases.get(requested);
+          phases.delete(job.model);
+          if (actual?.size && !failed) {
+            const lease = leases.get(modelKey(nameOf(actual)));
             if (lease) lease.lastUsed = clock();
-            confirmedModel = lease?.name;
-          };
-          if (duringSwitch()) {
-            if (ctx <= switchingSmall.context) await serveWarm();
-            else await submit(lane, run);
-            return;
           }
-          let canServe = false;
-          try {
-            const tags = await inventory(signal);
-            const tag = tags.find((t) => modelKey(t.name) === requested);
-            if (tag && cfg.groups.autocomplete && (await describe(tag, signal)).protected) {
-              const active = (await snapshot(signal)).find((m) => modelKey(m.name) === requested);
-              canServe = Boolean(active && ctx <= (active.context_length ?? 0));
-            }
-          } catch (error) {
-            if (!duringSwitch() || signal.aborted) throw error;
-            canServe = ctx <= switchingSmall.context;
+          if (failed && !task.warm) {
+            cooledUntil.set(job.model, clock() + 3000);
+            failures++;
           }
-          if (canServe) {
-            await serveWarm();
-            return;
-          }
-          await submit(lane, run);
-        });
-      } else await submit(lane, run);
+          const options = task.profile ?? prediction(job);
+          const observedContext = actual?.context_length;
+          // Never reuse an observation for a longer explicit or automatic
+          // context. Forwarded generation options stay untouched.
+          const compatibleContext = observedContext && observedContext >=
+            Math.min(job.requestedContext || model.servingContext || options.defaultContext || observedContext,
+              model.contextLength || Infinity);
+          const id = compatibleContext ? options.id :
+            profileKey(model, options.backend, observedContext, job.signature, operation);
+          let predicted;
+          try { predicted = predictedMemory(model, options).runtime; } catch { /* Unknown estimate. */ }
+          profiles.record(failed ? options.id : id, model, options.backend, {
+            at: clock(), failed, size: actual?.size, context: observedContext, loadMs: task.loadMs, predicted,
+            hostDelta: Number.isFinite(task.hostPeak - task.hostBefore) ? Math.max(0, task.hostPeak - task.hostBefore) : undefined,
+          });
+        }
+      }, fields);
       event(res.statusCode >= 400 ? "error" : "finished", {
         model: requestModel, residentModel: confirmedModel, requestId,
-        elapsedMs: Math.round(performance.now() - start),
+        elapsedMs: Math.round(performance.now() - submitted),
         status: res.statusCode,
       });
     } catch (error) {
       if (["ECONNREFUSED","ECONNRESET","UND_ERR_SOCKET"].includes(error.cause?.code))
-        startup.reset();
-      event("error", {
+        disconnected(error);
+      event(signal.aborted ? "cancelled" : "error", {
         status: error.status ?? 503, model: requestModel, requestId,
         reason: error.status
           ? error.message
@@ -681,7 +980,7 @@ export function createScheduler({
       lastUse = clock();
       if (counted) requestBodies--;
       outstandingBytes -= charged;
-      if (!activeRequests) scheduleExpiry();
+      scheduleMaintenance();
     }
   });
   server.on("listening", () => {
@@ -689,13 +988,14 @@ export function createScheduler({
   });
   server.control = {
     "POST /drain": async () => {
-      if (activeRequests || busy() || maintenance || changingSettings || initializing)
+      if (activeRequests || busy() || maintenance || changingSettings || initializing || uncertainLoad)
         throw new RequestError(409, "Active requests; wait for them to finish");
       draining = true;
       return { draining };
     },
     "POST /resume": async () => {
       draining = false;
+      queue.wake();
       return { draining };
     },
     "GET /status": async () => {
@@ -706,20 +1006,21 @@ export function createScheduler({
         residencyFresh = false;
       }
       return {
-        memory: await memory(),
+        memory: await readBudget(),
         residents: lastResidents.map(row => {
           const id = modelKey(nameOf(row));
           const lease = leases.get(id);
           const info = kinds.get(id);
           return { ...row, role: info?.role ?? "llm", priority: info?.priority ?? 4,
             preferred: info?.protected ?? false, residentSince: lease?.since,
-            idleSince: lease?.lastUsed,
+            idleSince: lease?.lastUsed, residency: info?.residency,
           };
         }),
         residencyFresh,
         activeRequests, phases: Object.fromEntries(phases), startupProblem,
-        queue: lane.status(),
-        autocompleteQueue: completionLane.status(),
+        queue: queue.status(job => job.lane !== "autocomplete"),
+        autocompleteQueue: queue.status(job => job.lane === "autocomplete"),
+        execution: executionStatus(),
         activity: history.slice(-120),
         settings: store.get(),
       };
@@ -727,7 +1028,7 @@ export function createScheduler({
     "GET /models": async () => {
       const list = [];
       for (const tag of await inventory()) list.push(await describe(tag));
-      return list.map(model => ({ ...model,
+      return list.map(model => ({ ...model, ...modelMetrics(model),
         displayName: !store.get().models[modelKey(model.name)]?.displayName &&
           list.some(other => other.name !== model.name && other.displayName === model.displayName)
           ? model.name : model.displayName,
@@ -737,7 +1038,7 @@ export function createScheduler({
         other.parent === model.name)).map(other => other.name) }));
     },
     "POST /settings": async (body) => {
-      if (activeRequests || busy() || draining || maintenance || initializing || changingSettings)
+      if (activeRequests || busy() || draining || maintenance || initializing || changingSettings || uncertainLoad)
         throw new RequestError(409, "Wait for active requests");
       changingSettings = true;
       let resolveBarrier;
@@ -757,8 +1058,8 @@ export function createScheduler({
           }
           await warmCompletion();
         }
-        await reconcileMains();
-        if (before.workMode !== body.workMode) scheduleExpiry();
+        await withResources(() => reconcileMains());
+        scheduleMaintenance(75);
       } catch (error) {
         if (store.get() !== before) {
           store.save(before);
@@ -799,7 +1100,51 @@ export function createScheduler({
       return { cleared: true };
     },
     "GET /defaults": async () => defaults(),
+    "GET /diagnostics": async () => {
+      const active = [...assignments];
+      const waiting = queue.waiting();
+      const now = clock();
+      return {
+        schema: 1, backend: lastConnection, backendVersion: startup.version(), execution: parallelMode(),
+        pressure: budget.pressure, recovering: budget.recovering ?? false,
+        active: active.length, waiting: waiting.length,
+        oldestActiveSeconds: Math.max(0, ...active.map(task => Math.floor((now - task.job.at) / 1000))),
+        oldestWaitingSeconds: Math.max(0, ...waiting.map(job => Math.floor((now - job.at) / 1000))),
+        modelIssue: uncertainLoad ? "load-unconfirmed" : startupProblem,
+        recentFailures: failures,
+        counts: Object.fromEntries(["llm", "autocomplete", "embedding", "reranker", "auxiliary"]
+          .map(lane => [lane, active.filter(task => task.job.lane === lane).length])),
+      };
+    },
   };
+  function executionStatus() {
+    const active = [...assignments];
+    return {
+      mode: parallelMode(), active: active.filter(task => task.at !== undefined).length,
+      waiting: queue.waiting().length, reservedBytes: active.reduce((sum, task) => sum + task.reserved, 0),
+      tasks: [
+        ...active.map(task => ({ id: task.job.requestId, model: task.job.currentModel.name,
+          operation: task.job.lane === "autocomplete" ? "completion" : task.job.operation,
+          state: phases.get(task.job.model) ?? (task.at === undefined ? "preparing" : "running") })),
+        ...queue.waiting().map(job => ({ id: job.requestId, model: job.currentModel.name, operation: job.operation,
+          state: "waiting", reason: job.waitReason })),
+      ],
+    };
+  }
+  function modelMetrics(model) {
+    const backend = backendProfile();
+    const latest = profiles.latest(model, backend);
+    let forecast;
+    try {
+      forecast = predictedMemory(model, { context: latest?.context ?? 0, observed: latest?.highWater,
+        samples: latest?.samples, defaultContext: backendConfig.context || (backendConfig.managed ? 262144 : 0),
+        parallel: backendConfig.parallel || 1 });
+    } catch { /* The UI displays unknown values explicitly. */ }
+    return { forecast, profile: latest ? {
+      loadMs: latest.loadMs, lastUsed: latest.lastUsed, context: latest.context,
+      hostDelta: latest.hostDelta, failures: latest.failures, errorBytes: latest.errorBytes,
+    } : undefined };
+  }
   async function supportingEndpoint(name) {
     const tag = (await inventory()).find(t => modelKey(t.name) === modelKey(name));
     if (!tag) return false;
@@ -807,7 +1152,7 @@ export function createScheduler({
     return !caps.includes("completion") && caps.some(cap => ["embedding", "rerank", "reranker", "ranking"].includes(cap));
   }
   async function releaseSelected(name) {
-    return lane.submit(modelKey(name), 0, 30000, new AbortController().signal, async () => {
+    return withResources(async () => {
       if ((await residents()).some(n => modelKey(n) === modelKey(name))) await unload([name], undefined, undefined, "completion-changed");
     });
   }
@@ -826,16 +1171,24 @@ export function createScheduler({
     if (initializing) return;
     initializing = true;
     try {
-      await startup.wait(new AbortController().signal);
-      await reconcileMains();
-      if (store.get().autocomplete && (await memory()).pressure === "normal") await warmCompletion();
+      await waitBackend(AbortSignal.timeout(22_000));
+      await withResources(async () => {
+        await confirmInterruptedLoad();
+        if (!uncertainLoad) await reconcileMains();
+      });
+      if (uncertainLoad) {
+        startupProblem = "load-unconfirmed";
+        return;
+      }
+      if (store.get().autocomplete && (await readBudget()).pressure === "normal") await warmCompletion();
       startupProblem = null;
     } catch {
       startupProblem = "initialization";
       event("error", { reason: "Could not initialize configured models" });
     } finally {
       initializing = false;
-      scheduleExpiry();
+      queue.wake();
+      scheduleMaintenance(150);
     }
   };
   async function releaseOwned() {
@@ -844,88 +1197,147 @@ export function createScheduler({
   }
   server.control["POST /release-idle"] = async () => {
     if (!draining || activeRequests || busy() || maintenance) throw new RequestError(409, "Wait for active requests");
-    await releaseOwned();
+    await withResources(releaseOwned);
     return { released: true };
   };
 
-  let expiryTimer;
-  function scheduleExpiry() {
-    clearTimeout(expiryTimer);
-    const seconds = store.get().idleSeconds;
-    if (seconds <= 0) return;
-    const dates = [...leases].filter(([id]) => !kinds.get(id)?.protected)
-      .map(([, lease]) => lease.lastUsed + seconds * 1000);
-    if (!dates.length) return;
-    expiryTimer = setTimeout(maintainSafely, Math.max(25, Math.min(...dates) - clock()));
-    expiryTimer.unref();
+  let maintenanceTimer, maintenanceAt = Infinity, lastMaintenanceError = -Infinity;
+  let stopObservation;
+  try { stopObservation = subscribeMemory?.(() => scheduleMaintenance(30)); }
+  catch { /* Adaptive polling is sufficient when native events are unavailable. */ }
+
+  function scheduleMaintenance(soon = Infinity) {
+    if (closed) return;
+    const now = clock();
+    const constrained = warned || budget.paging || budget.recovering;
+    const active = assignments.size > 0;
+    const interval = allocation ? (stopObservation ? 750 : 2500) :
+      constrained ? 2000 : active ? (stopObservation ? 12_000 : 4000) : maintenanceInterval;
+    let next = now + Math.min(soon, interval);
+    if (!allocation && !maintenance && !draining && !initializing && !changingSettings && !changesInFlight) {
+      const config = store.get();
+      for (const [id, lease] of leases) {
+        const seconds = idleSeconds(kinds.get(id), config);
+        const row = lastResidents.find(entry => modelKey(nameOf(entry)) === id);
+        if (seconds >= 0 && row && !inUse(row)) next = Math.min(next, lease.lastUsed + seconds * 1000);
+      }
+      for (const until of cooledUntil.values()) if (until > now) next = Math.min(next, until);
+    }
+    next = Math.max(next, now + 25, lastMaintenanceError + 2500);
+    if (next >= maintenanceAt && maintenanceTimer) return;
+    clearTimeout(maintenanceTimer);
+    maintenanceAt = next;
+    maintenanceTimer = setTimeout(() => {
+      maintenanceAt = Infinity;
+      maintenanceTimer = undefined;
+      maintainSafely();
+    }, next - now);
+    maintenanceTimer.unref();
   }
 
   server.maintain = async () => {
-    if (activeRequests || busy() || draining || maintenance || initializing || changingSettings) return;
+    if (closed || draining || maintenance || initializing || changingSettings || changesInFlight) return;
     maintenance = true;
-    // Hold new inference while selecting and confirming idle victims.
-    let resume;
-    idleRelease = new Promise(resolve => { resume = resolve; });
+    let warm = false;
     try {
-      const state = demandState?.();
-      if (state && !state.running && clock() - Math.max(lastUse, state.changed) >= idleDebounce) {
-        await releaseOwned();
-        const latest = demandState();
-        if (latest && !latest.running && !activeRequests && clock() - latest.changed >= idleDebounce)
-          onIdle?.();
-        return;
-      }
-      const cfg = store.get();
-      if (!leases.size && !cfg.autocomplete && !startupProblem) return;
-      const host = await memory();
-      const running = await snapshot();
-      const entries = await runningDetails(running, await inventory());
-      const seconds = cfg.idleSeconds;
-      const expired = entries.filter(entry => !entry.protected && seconds > 0 &&
-        clock() - entry.lastUsed >= seconds * 1000);
-      await unload(expired.map(entry => entry.name), undefined, undefined, "idle-timeout");
-
-      if (host.pressure !== "normal" || host.available < cfg.reserveGiB * GiB) {
-        let current = host;
-        const idle = evictionOrder(entries.filter(entry => !expired.includes(entry)));
-        for (const entry of idle) {
-          if (current.pressure === "normal" && current.available >= cfg.reserveGiB * GiB) break;
-          // A warning or a small reserve deficit may release auxiliary/main
-          // models. Only a confirmed critical reading sacrifices dedicated completion.
-          if (entry.protected && current.pressure !== "critical") break;
-          await unload([entry.name], undefined, undefined, "memory-pressure");
-          current = await memory(true);
-          if (current.pressure === "warning") break;
+      await withResources(async () => {
+        if (draining || closed || initializing || changingSettings || changesInFlight) return;
+        const state = demandState?.();
+        if (!activeRequests && !busy() && state && !state.running &&
+            clock() - Math.max(lastUse, state.changed) >= idleDebounce && !uncertainLoad) {
+          let resume;
+          idleRelease = new Promise(resolve => { resume = resolve; });
+          try {
+            if (leases.size || lastResidents.length) await releaseOwned();
+            const latest = demandState();
+            if (latest && !latest.running && !activeRequests && clock() - latest.changed >= idleDebounce)
+              onIdle?.();
+          } finally {
+            idleRelease = undefined;
+            resume();
+          }
+          return;
         }
-        return;
-      }
-      const selected = modelKey(cfg.autocomplete);
-      if (cfg.autocomplete && cfg.groups.autocomplete && !entries.some(entry => entry.id === selected) &&
-          clock() >= retryPinAt) {
-        retryPinAt = clock() + 30_000;
-        // Run through admission after reopening the gateway to its internal call.
-        queueMicrotask(() => warmCompletion().catch(() => {
-          event("error", { model: cfg.autocomplete, reason: "Completion will retry when memory is available" });
-        }));
-      }
-      startupProblem = null;
+
+        const cfg = store.get();
+        const now = clock();
+        for (const [id, until] of cooledUntil) if (until <= now) cooledUntil.delete(id);
+        if (!leases.size && !allocation && !cfg.autocomplete && !startupProblem && !warned) return;
+        let host = await readBudget();
+        if (allocation) {
+          // Never race Ollama's one pending runner allocation. Peak samples
+          // still run while it loads, and existing warm streams remain independent.
+          if (Number.isFinite(host.used)) allocation.hostPeak = Math.max(allocation.hostPeak ?? 0, host.used);
+          return;
+        }
+        if (uncertainLoad) {
+          // Readiness probes can establish that a backend disappeared and
+          // returned. Until then an unconfirmed cold allocation keeps its fence.
+          if (!startup.version()) await waitBackend(AbortSignal.timeout(22_000));
+          await confirmInterruptedLoad();
+          return;
+        }
+        const running = await snapshot(undefined, 1500);
+        const entries = await runningDetails(running, await inventory());
+        const available = entries.filter(entry => !inUse(entry.row));
+        const expired = available.filter(entry => {
+          const seconds = idleSeconds(entry.model, cfg);
+          return seconds >= 0 && now - entry.lastUsed >= seconds * 1000;
+        });
+        const immediate = expired.filter(entry => idleSeconds(entry.model, cfg) === 0);
+        await unload(immediate.map(entry => entry.name), undefined, undefined, "task-complete");
+        await unload(expired.filter(entry => !immediate.includes(entry)).map(entry => entry.name),
+          undefined, undefined, "idle-timeout");
+        if (expired.length) host = await readBudget(true);
+        if (host.pressure === "unknown") return;
+        if (host.pressure !== "normal" || host.paging || host.available < cfg.reserveGiB * GiB) {
+          const candidates = evictionOrder(available.filter(entry => !expired.includes(entry)));
+          for (const entry of candidates) {
+            const tight = host.pressure !== "normal" || host.paging || host.available < cfg.reserveGiB * GiB;
+            if (!tight || host.pressure === "unknown") break;
+            if (entry.protected && host.pressure !== "critical") break;
+            if (host.pressure === "warning" && (entry.role === "llm" || clock() < pressureReleaseAt)) break;
+            const reason = host.pressure === "normal" && !host.paging ? "memory-budget" : "memory-pressure";
+            await unload([entry.name], undefined, undefined, reason);
+            if (host.pressure === "warning") pressureReleaseAt = clock() + 2500;
+            host = await readBudget(true);
+          }
+          return;
+        }
+        // Recovery holds and per-model cooldowns also apply to the protected pin.
+        if (!host.recovering && cfg.autocomplete && cfg.groups.autocomplete &&
+            !entries.some(entry => entry.protected) &&
+            now >= retryPinAt && now >= (cooledUntil.get(modelKey(cfg.autocomplete)) ?? 0)) {
+          retryPinAt = now + 30_000;
+          warm = true;
+        }
+        if (!warm) startupProblem = null;
+      });
     } finally {
       maintenance = false;
-      idleRelease = undefined;
-      resume();
-      // In-flight work reschedules when it finishes.
-      if (!activeRequests) scheduleExpiry();
+      queue.wake();
+      scheduleMaintenance();
     }
+    if (warm) void warmCompletion().catch(() => {
+      event("error", { reason: "completion-retry" });
+    });
   };
 
   function maintainSafely() {
-    server.maintain().catch(() => event("error", { reason: "Idle memory check failed" }));
+    server.maintain().catch(() => {
+      if (clock() - lastMaintenanceError > 30_000) event("error", { reason: "memory-check-failed" });
+      lastMaintenanceError = clock();
+      clearTimeout(maintenanceTimer);
+      maintenanceTimer = undefined;
+      maintenanceAt = Infinity;
+      scheduleMaintenance();
+    }).finally(() => scheduleMaintenance());
   }
-  const timer = setInterval(maintainSafely, maintenanceInterval);
-  timer.unref();
+  scheduleMaintenance();
   server.on("close", () => {
-    clearInterval(timer);
-    clearTimeout(expiryTimer);
+    closed = true;
+    clearTimeout(maintenanceTimer);
+    stopObservation?.();
   });
   return server;
 }
@@ -939,10 +1351,21 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     process.env.RESIDENCY_HOME ??
     join(homedir(), "Library/Application Support/Ollama Residency Scheduler");
   const backendJob = process.env.RESIDENCY_OWN_BACKEND;
+  const backendID = process.env.RESIDENCY_BACKEND_JOB ?? backendJob;
   const store = settingsStore(dir, process.env.RESIDENCY_AUTOCOMPLETE ?? defaults().autocomplete);
   const journal = activityLog(dir);
+  const backendConfig = JSON.parse(process.env.RESIDENCY_BACKEND_CONFIG ?? "{}");
   const server = createScheduler({
     journal,
+    backendConfig,
+    profilePath: join(dir, "model-profiles.json"),
+    loadGuard: allocationGuard(dir),
+    backendProcess: backendID ? () => new Promise(resolve => {
+      execFile("/bin/launchctl", ["print", backendID], { timeout: 1500 }, (error, output) => {
+        resolve(error ? undefined : /^\s*pid = (\d+)$/m.exec(output)?.[1]);
+      });
+    }) : undefined,
+    subscribeMemory: watchMemory,
     wakeBackend: backendJob ? () => execFile("/bin/launchctl", ["kickstart", backendJob], () => {}) : undefined,
     demandState: process.env.RESIDENCY_STARTUP === "demand" ? () => {
       try {

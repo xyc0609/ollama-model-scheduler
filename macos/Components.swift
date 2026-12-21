@@ -79,8 +79,8 @@ struct ModelBadge: View {
 
   private var appearance: (String, Color) {
     switch state {
-    case "ready": return ("checkmark.circle.fill", .green)
-    case "active": return ("bolt.circle.fill", .green)
+    case "ready", "idle-resident": return ("checkmark.circle.fill", .green)
+    case "active", "generating", "retrieving", "completing", "ranking": return ("bolt.circle.fill", .green)
     case "loading": return ("arrow.down.circle", .orange)
     case "releasing": return ("arrow.up.circle", .orange)
     case "waiting": return ("clock", .orange)

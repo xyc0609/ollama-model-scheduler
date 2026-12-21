@@ -113,3 +113,27 @@ export function activityLog(dir) {
     },
   };
 }
+
+// One atomic marker spans the cases where the gateway exits mid-load. It does
+// not include any input, output, credentials or runtime paths.
+export function allocationGuard(dir) {
+  const path = join(dir, "pending-allocation.json");
+  return {
+    read() {
+      try {
+        if (statSync(path).size > 4096) return;
+        const row = JSON.parse(readFileSync(path, "utf8"));
+        if (typeof row.name === "string" && row.name.length <= 256) return row;
+      } catch { /* A fresh profile has no interrupted allocation. */ }
+    },
+    mark(row) {
+      const tmp = path + "." + process.pid + ".tmp";
+      writeFileSync(tmp, JSON.stringify(row), { mode: 0o600 });
+      renameSync(tmp, path);
+    },
+    clear() {
+      try { unlinkSync(path); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    },
+  };
+}

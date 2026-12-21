@@ -30,7 +30,7 @@ const agents = join(homedir(), "Library/LaunchAgents");
 const label = "org.ollama-residency.manager" + (test ? "." + test : "");
 const domain = "gui/" + process.getuid();
 const statePath = join(root, "installation.json");
-const serviceVersion = 4;
+const serviceVersion = 5;
 const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
@@ -251,8 +251,14 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   mkdirSync(backup, { recursive: true, mode: 0o700 });
   const runtime = join(backup, "runtime");
   mkdirSync(runtime, { mode: 0o700 });
-  for (const f of ["scheduler.mjs", "policy.mjs", "queue.mjs", "control.mjs"])
+  for (const f of ["scheduler.mjs", "policy.mjs", "queue.mjs", "control.mjs", "profiles.mjs", "layouts.mjs"])
     copyFileSync(join(src, f), join(runtime, f), constants.COPYFILE_EXCL);
+  if (existsSync(join(src, "memory-monitor.node")))
+    copyFileSync(join(src, "memory-monitor.node"), join(runtime, "memory-monitor.node"), constants.COPYFILE_EXCL);
+  // Keep argv[1] distinct from the module so the import check never starts a listener.
+  run(process.execPath, ["--input-type=module", "-e",
+    "import { pathToFileURL } from 'node:url'; await import(pathToFileURL(process.argv[2]));",
+    "check-runtime", join(runtime, "scheduler.mjs")], { timeout: 8000 });
   for (const f of ["settings.json", "installation.json"])
     if (existsSync(join(root, f))) copyFileSync(join(root, f), join(backup, f));
   const owned = listeners(p),
@@ -353,12 +359,23 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   const privateJobs = join(backup, "jobs");
   mkdirSync(privateJobs, { mode: 0o700 });
   const entries = [];
+  const backendEnv = { ...oldBackendPrefs, OLLAMA_HOST: "127.0.0.1:" + b,
+    OLLAMA_MAX_LOADED_MODELS: String(runnerLimit()), OLLAMA_KEEP_ALIVE: "-1", OLLAMA_NO_CLOUD: "1",
+    ...(test && process.env.ORS_TEST_MODELS ? { OLLAMA_MODELS: process.env.ORS_TEST_MODELS } : {}) };
+  const backendConfig = {
+    managed: true,
+    context: Number(backendEnv.OLLAMA_CONTEXT_LENGTH) || 0,
+    parallel: Number(backendEnv.OLLAMA_NUM_PARALLEL) || 1,
+    maxRunners: Number(backendEnv.OLLAMA_MAX_LOADED_MODELS),
+    kvCache: backendEnv.OLLAMA_KV_CACHE_TYPE,
+    modelsDirectory: backendEnv.OLLAMA_MODELS,
+    fingerprint: hash(JSON.stringify(Object.entries(backendEnv).filter(([key]) => key !== "OLLAMA_HOST")
+      .sort(([a], [b]) => a.localeCompare(b)))),
+  };
   entries.push([
       backend,
       [ollama, "serve"],
-      { ...oldBackendPrefs, OLLAMA_HOST: "127.0.0.1:" + b,
-        OLLAMA_MAX_LOADED_MODELS: String(runnerLimit()), OLLAMA_KEEP_ALIVE: "-1", OLLAMA_NO_CLOUD: "1",
-        ...(test && process.env.ORS_TEST_MODELS ? { OLLAMA_MODELS: process.env.ORS_TEST_MODELS } : {}) },
+      backendEnv,
       startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
     ]);
   entries.push([
@@ -366,16 +383,23 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     // Register the listener before Node starts, including during a legacy migration.
     [...(activator ? [activator] : []), process.execPath, join(runtime, "scheduler.mjs")],
     { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b),
-      RESIDENCY_STARTUP: startup.mode,
+      RESIDENCY_STARTUP: startup.mode, RESIDENCY_BACKEND_CONFIG: JSON.stringify(backendConfig),
+      RESIDENCY_BACKEND_JOB: domain + "/" + backend,
       ...(startup.mode === "demand" ? { RESIDENCY_OWN_BACKEND: domain + "/" + backend } : {}) },
     startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
   ]);
   if (startup.mode === "demand")
     entries.push([label + ".workspace", [observer, root, String(p)], {}, {}]);
-  const jobs = entries.map(([id, args, env, opts]) => ({
-    id, xml: formatJob(id, args, env, opts),
-    path: startup.mode === "manual" ? join(privateJobs, id + ".plist") : file(id)
-  }));
+  const retained = new Set();
+  const jobs = entries.map(([id, args, env, opts]) => {
+    const xml = formatJob(id, args, env, opts);
+    const previous = previousJobs.find(job => job.id === id);
+    if (previous?.hash === hash(xml) && startup.mode === prior?.startup?.mode) {
+      retained.add(id);
+      return { id, xml, path: jobPath(previous) };
+    }
+    return { id, xml, path: startup.mode === "manual" ? join(privateJobs, id + ".plist") : file(id) };
+  });
   const s = {
     previous,
     legacyHash, legacyBackendHash,
@@ -388,6 +412,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   };
   const removed = [], created = [];
   let legacyBackendStopped = false;
+  const wasRunning = prior && jobRunning(gateway);
   try {
     if (prior) {
       if (jobRunning(gateway)) {
@@ -396,12 +421,14 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
           control("release-idle");
       }
       for (const j of [...previousJobs].reverse()) {
+        if (retained.has(j.id)) continue;
         safeRemoveJob(j);
         removed.push(j);
       }
     }
     atomic(statePath, s);
     for (const j of jobs) {
+      if (retained.has(j.id)) continue;
       writeFileSync(jobPath(j), j.xml, { mode: 0o600, flag: "wx" });
       created.push(j);
     }
@@ -435,12 +462,17 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     // Register the backend before the gateway becomes visible to socket clients.
     for (const j of jobs) {
       if (startup.mode === "manual" && !startManual) continue;
+      if (retained.has(j.id) && live(j.id)) continue;
       if (j.id === gateway) await bootstrapGateway(j.id, jobPath(j), p, previous);
       else launch("bootstrap", domain, jobPath(j));
     }
-    if (startup.mode === "login" || (startup.mode === "manual" && startManual)) {
+    if (startup.mode === "login" || (startup.mode === "manual" && startManual) ||
+        (startup.mode === "demand" && wasRunning)) {
       const j = jobs.find(job => job.id === gateway);
       await waitHealth(p, true, previous === "legacy" ? () => bootstrapGateway(gateway,jobPath(j),p,previous) : undefined);
+      const diagnostic = JSON.parse(run("/usr/bin/curl", ["-fsS", "--max-time", "5", "--unix-socket",
+        join(root, "control.sock"), "http://localhost/diagnostics"]));
+      if (diagnostic.schema !== 1) throw Error("Updated gateway diagnostics did not answer");
     }
   } catch (e) {
     if (prior) {
@@ -458,6 +490,71 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   }
   return { active: true, backup, port: p };
 }
+
+async function diagnose(state, startup) {
+  const p = state?.port ?? 11434, b = state?.backendPort ?? 11435;
+  const processId = id => {
+    const result = spawnSync("/bin/launchctl", ["print", domain + "/" + id], { encoding: "utf8", timeout: 2000 });
+    return /^\s*pid = (\d+)$/m.exec(result.stdout ?? "")?.[1];
+  };
+  const gatewayID = label + ".gateway", backendID = label + ".backend";
+  const gateway = processId(gatewayID), backend = processId(backendID);
+  const expectedIdle = startup.mode !== "login";
+  const portCheck = (port, owner, socketActivation = false) => {
+    try {
+      const owners = listeners(port);
+      if (!owners.length) return "free";
+      if (owners.every(pid => pid === owner ||
+          (socketActivation && pid === "1" && live(gatewayID)))) return "owned";
+      return "port-conflict";
+    } catch { return "unverified"; }
+  };
+  let runtime;
+  if (gateway) {
+    try {
+      runtime = JSON.parse(run("/usr/bin/curl", ["-fsS", "--max-time", "3", "--unix-socket",
+        join(root, "control.sock"), "http://localhost/diagnostics"]));
+    } catch { /* An older gateway does not expose this read-only operation. */ }
+  }
+  let version;
+  if (backend) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${b}/api/version`, {
+        signal: AbortSignal.timeout(1800), redirect: "error",
+      });
+      if (response.ok) {
+        const value = (await response.json()).version;
+        if (typeof value === "string" && /^[\w.+-]{1,50}$/.test(value)) version = value;
+      } else await response.body?.cancel();
+    } catch { /* The job exists but did not answer. */ }
+  }
+  const jobs = state?.jobs ?? [];
+  const valid = jobs.length > 0 && jobs.every(job => {
+    try { return hash(readFileSync(jobPath(job))) === job.hash && plist(jobPath(job)).Label === job.id; }
+    catch { return false; }
+  });
+  const registration = existing => jobs.length && jobs.every(job =>
+    existing ? live(job.id) : !live(job.id));
+  const startupOK = state && (startup.mode === "manual" && !gateway ? registration(false) : registration(true));
+  return { schema: 1, startup: startup.mode,
+    checks: {
+      gateway: gateway ? runtime ? "healthy" : "unverified" : expectedIdle ? "idle" : "unavailable",
+      backend: version ? "healthy" : !backend && expectedIdle ? "idle" : "unavailable",
+      proxyPort: portCheck(p, gateway, startup.mode !== "manual"),
+      backendPort: portCheck(b, backend),
+      launchAgents: state ? valid ? "healthy" : "job-mismatch" : "unconfigured",
+      startup: state ? startupOK ? "healthy" : "job-mismatch" : "unconfigured",
+      compatibility: runtime?.execution ?? "unverified",
+      connection: runtime?.backend === "up" ? "healthy" : gateway ? "unverified" : expectedIdle ? "idle" : "unavailable",
+      models: runtime ? runtime.modelIssue ?? (runtime.recentFailures > 0 ? "recent-failures" : "healthy") : "unverified",
+      tasks: runtime ? (Math.max(runtime.oldestActiveSeconds, runtime.oldestWaitingSeconds) >= 120 ? "long-task" : "healthy") : "unverified",
+    },
+    gatewayVersion: state?.version, backendVersion: version,
+    metrics: runtime ? { active: runtime.active, waiting: runtime.waiting, pressure: runtime.pressure,
+      recovering: runtime.recovering, recentFailures: runtime.recentFailures,
+      oldestActiveSeconds: runtime.oldestActiveSeconds, oldestWaitingSeconds: runtime.oldestWaitingSeconds } : undefined,
+  };
+}
 async function main() {
   const [action, p, b, mode = "login", jsonApps = "[]"] = process.argv.slice(2);
   const state = () => JSON.parse(readFileSync(statePath, "utf8"));
@@ -467,6 +564,11 @@ async function main() {
     console.log(
       JSON.stringify({ installed: existsSync(statePath), running: jobRunning(label + ".gateway"), startup: existsSync(statePath) ? (state().startup ?? choice("login", [])) : pref(), root }),
     );
+    return;
+  }
+  if (action === "diagnose") {
+    const current = existsSync(statePath) ? state() : null;
+    console.log(JSON.stringify(await diagnose(current, current?.startup ?? pref())));
     return;
   }
   mkdirSync(root, { mode: 0o700, recursive: true });

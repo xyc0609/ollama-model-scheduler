@@ -1,10 +1,10 @@
-# Ollama Residency Scheduler 2.1.3
+# Ollama Residency Scheduler 2.2.0 — Intelligent Scheduling
 
 [简体中文](README.zh-CN.md)
 
 A native Mac app for sharing local AI between your everyday tools. Choose how long AI stays ready and when the service starts. Existing Ollama and OpenAI-compatible clients can keep using their current local address.
 
-[Download the Apple Silicon installer](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v2.1.3)
+[Download the latest public Apple Silicon release](https://github.com/xyc0609/ollama-model-scheduler/releases/latest)
 
 ## Getting started
 
@@ -15,15 +15,17 @@ A native Mac app for sharing local AI between your everyday tools. Choose how lo
 
 ## Model residency
 
-One main model can share memory with several lightweight models, such as BGE embeddings and a dedicated code completion model. When another main model is requested, the scheduler lets active work finish and confirms the old main model has unloaded before starting the new one. It keeps auxiliary models resident when memory permits.
+One main model can share memory with several lightweight models, such as BGE embeddings and a dedicated code completion model. The five task lanes accept main, completion, embedding, reranking and other auxiliary tasks. Compatible warm runners can execute concurrently on Ollama 0.40.22. An unqualified backend or the Advanced serial setting uses one task at a time. When switching main models, the scheduler lets active work finish and confirms Ollama unloaded the previous runner before starting the next one.
 
-The scheduler considers macOS memory pressure, model weights, context and a system reserve. When space runs short, it releases idle general-purpose helpers first, then embeddings and rerankers, then the main model. The dedicated completion model is released only as a last resort under critical pressure and is warmed again when memory permits. Native reranking requires support from the installed Ollama version.
+The scheduler tracks macOS memory pressure, model weights, context, measured runner allocations and a system reserve. Pressure can release idle models while other tasks continue. General-purpose helpers go first, followed by embeddings and rerankers, then an idle main model. The dedicated completion model is released only as a last resort under critical pressure and is warmed again after memory stabilizes. Native reranking depends on the installed Ollama version.
 
 | Work mode | Main and ordinary auxiliary models after their last task |
 |---|---|
 | Eco | Release after 3 minutes |
 | Balanced | Release after 15 minutes |
 | Performance | Keep ready while memory permits. A main-model switch can release the previous main model. |
+
+Open a model's editor to set its own idle timeout, prefer retention within its eviction tier, release it after a task or keep an eligible lightweight model resident. The system memory protections, main-model limit and startup method apply to every model. Model profiles are stored locally and distinguish measured runner memory from predicted runtime and load peak.
 
 Choose **Start at login** for a background service without a window, **Start manually** for explicit start and stop, or **Start on demand** and select associated apps. Any mode can be paired with any startup method. On demand, launchd owns the local socket and a small native observer watches the running application list. An API connection also wakes the service. After the last associated app exits and gateway work finishes, the service releases managed models and exits on an idle check (normally 60–90 seconds). The observer stays available. Separately owned Ollama services keep their own lifecycle.
 
@@ -32,6 +34,8 @@ Choose **Start at login** for a background service without a window, **Start man
 The default proxy and backend ports are **11434** and **11435**, both on IPv4 loopback. The installer recognizes a supported existing gateway or official Ollama app and checks ownership before handover. A port held by another service produces an error. Settings → Advanced → **Disable and restore original Ollama** requests confirmation and restores the recorded previous setup. **Release memory** keeps the model files on disk.
 
 The local arm64 build uses an ad-hoc signature. Apple Developer ID signing and notarization require a distribution identity. Follow macOS first-open prompts. Public downloads, when available, are listed on the repository’s [Releases page](https://github.com/xyc0609/ollama-model-scheduler/releases).
+
+Settings includes a read-only service diagnosis with a redacted JSON export. **Check for updates** reads GitHub Releases from the app and opens the public download page. Optional stable-release reminders run when the manager is in the foreground. Scheduling works offline.
 
 ## Build and verify
 
@@ -42,4 +46,4 @@ node --test scheduler.test.mjs tests/policy.test.mjs
 bash scripts/build-macos.sh
 ```
 
-The app and DMG appear in `dist/`. See the [2.1.3 Home check](docs/validation.md#213-verification), [dynamic residency validation](docs/validation.md#210-verification), [architecture](docs/architecture.md), [client coverage](docs/compatibility.md) and [changelog](CHANGELOG.md). MIT licensed.
+The app and DMG appear in `dist/`. See the [2.2.0 verification](docs/validation.md#220-verification), [architecture](docs/architecture.md), [client coverage](docs/compatibility.md) and [changelog](CHANGELOG.md). MIT licensed.

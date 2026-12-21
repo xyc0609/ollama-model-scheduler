@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { settingsStore } from "../control.mjs";
-import { defaults, classify, admit, GiB, validate } from "../policy.mjs";
+import { defaults, classify, admit, GiB, validate, predictedMemory, idleSeconds } from "../policy.mjs";
 import { modelQueue } from "../queue.mjs";
 
 test("missing attention head count cannot bypass the reserve", () => {
@@ -75,6 +75,39 @@ test("a cancelled queued job releases its place immediately", async () => {
   assert.equal(lane.status().waiting, 0);
   release();
   await active;
+});
+
+test("hybrid KV layers and exact high-water history constrain long-context estimates", () => {
+  const tag = {name: "hybrid:fixture", size: 50e9};
+  const info = {
+    "general.architecture": "hybrid", "general.parameter_count": 80e9, "hybrid.block_count": 48,
+    "hybrid.context_length": 262144, "hybrid.embedding_length": 2048, "hybrid.attention.head_count": 16,
+    "hybrid.attention.key_length": 256, "hybrid.attention.value_length": 256,
+    "hybrid.attention.head_count_kv": [0, 0, 0, 2],
+  };
+  const classifier = () => classify(tag, {capabilities:["completion"], model_info:info}, defaults());
+  // An incomplete layout cannot discount layers. The known full layout can.
+  assert.equal(classifier().kvHeads, 0);
+  info["hybrid.attention.head_count_kv"] = Array.from({length:48}, (_, i) => i % 4 === 3 ? 2 : 0);
+  const hybrid = classifier();
+  assert.equal(hybrid.kvHeads, 24);
+  const cold = predictedMemory(hybrid,{context:262144});
+  assert.ok(cold.runtime > hybrid.bytes + 6e9 && cold.peak > cold.runtime);
+  assert.ok(predictedMemory(hybrid,{context:262144, parallel: 2}).runtime > cold.runtime);
+  const observed = cold.runtime + 12e9;
+  assert.ok(predictedMemory(hybrid,{context:262144, samples:3, observed}).runtime >= observed);
+  assert.throws(() => predictedMemory({...hybrid, bytes: Number.MAX_VALUE}), {status: 503});
+});
+
+test("unsafe permanent residency and invalid timers cannot bypass model policy", () => {
+  const cfg = defaults();
+  cfg.models["large:latest"] = {group: "auxiliary", residency: "always"};
+  const model = classify({name:"large", size:55e9}, {capabilities:["completion"],
+    model_info:{"general.parameter_count":80e9}}, validate(cfg));
+  assert.equal(model.role, "llm");
+  assert.equal(idleSeconds(model, cfg), 900);
+  cfg.models["large:latest"] = {residency: "custom", idleSeconds: 0};
+  assert.throws(() => validate(cfg), {status: 400});
 });
 
 test("0.x settings migrate atomically, preserve per-tag edits and keep a byte-identical backup", t => {

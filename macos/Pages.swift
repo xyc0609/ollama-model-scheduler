@@ -20,7 +20,7 @@ struct Dashboard: View {
     if status.startupProblem != nil || status.residencyFresh == false {
       return (en ? "Service needs attention" : "服务需要处理", .orange)
     }
-    if status.queue.active != nil || status.autocompleteQueue.active != nil || (status.activeRequests ?? 0) > 0 {
+    if (status.execution?.active ?? 0) > 0 || status.queue.active != nil || status.autocompleteQueue.active != nil {
       return (en ? "AI is working" : "AI 正在工作", .green)
     }
     return (en ? "AI service is ready" : "AI 服务运行正常", .green)
@@ -41,11 +41,14 @@ struct Dashboard: View {
             Text(en ? "Waiting for a fresh model reading from Ollama." : "正在等待 Ollama 返回最新的模型状态。")
               .foregroundStyle(.secondary)
           }
-          let waiting = status.queue.waiting + status.autocompleteQueue.waiting
-          Label(waiting == 0 ? (en ? "No waiting tasks" : "暂无等待任务") :
-              (en ? "Waiting tasks · \(waiting)" : "等待任务 · \(waiting)"),
-            systemImage: "clock")
-            .foregroundStyle(.secondary)
+          taskSummary(status)
+          if ["critical", "warning", "unknown"].contains(status.memory.pressure) || status.memory.recovering == true {
+            let message = status.memory.recovering == true
+              ? (en ? "Waiting for memory pressure to stabilize." : "正在等待内存压力稳定。")
+              : status.memory.pressure == "unknown" ? localized("memory-unavailable", en)
+              : (en ? "Memory pressure is limiting new model loads." : "当前内存压力限制加载新模型。")
+            Label(message, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+          }
         } else {
           Text(en ? "Manage service startup in Settings." : "可在设置中管理服务启动。").foregroundStyle(.secondary)
         }
@@ -64,6 +67,34 @@ struct Dashboard: View {
       Text(value).fontWeight(.medium)
     }
   }
+  private func taskSummary(_ status: Status) -> some View {
+    let waiting = status.execution?.waiting ?? status.queue.waiting + status.autocompleteQueue.waiting
+    let running = status.execution?.active ?? [status.queue.active, status.autocompleteQueue.active].compactMap { $0 }.count
+    let residentIDs = Set(status.residencyFresh == false ? [] : status.residents.map { app.modelID($0.name) })
+    let pending = (status.execution?.tasks ?? []).filter {
+      !residentIDs.contains(app.modelID($0.model)) && ["waiting", "loading", "preparing"].contains($0.state)
+    }
+    return VStack(alignment: .leading, spacing: 8) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 18) { taskCounts(running, waiting) }
+        VStack(alignment: .leading, spacing: 7) { taskCounts(running, waiting) }
+      }
+      ForEach(pending.prefix(3)) { task in
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(app.title(for: task.model)).lineLimit(2)
+          Text("·")
+          Text(localized(task.state, en)).foregroundStyle(.secondary)
+        }.font(.callout)
+        .help(task.reason.map { localized($0, en) } ?? localized(task.state, en))
+      }
+    }
+  }
+  @ViewBuilder private func taskCounts(_ running: Int, _ waiting: Int) -> some View {
+    Label(en ? "Running tasks · \(running)" : "正在执行 · \(running)", systemImage: "bolt.circle")
+    Label(waiting == 0 ? (en ? "No waiting tasks" : "暂无等待任务") :
+      (en ? "Waiting tasks · \(waiting)" : "等待任务 · \(waiting)"), systemImage: "clock")
+      .foregroundStyle(.secondary)
+  }
   private func residentCard(_ status: Status) -> some View {
     let residents = status.residencyFresh == false ? [] : status.residents.sorted { lhs, rhs in
       lhs.size == rhs.size ? lhs.name < rhs.name : lhs.size > rhs.size
@@ -73,8 +104,8 @@ struct Dashboard: View {
     return GroupBox(en ? "Resident models" : "驻留模型") {
       VStack(alignment: .leading, spacing: 10) {
         if status.residencyFresh != false {
-          Text(en ? "Main \(mains) · Auxiliary \(residents.count - mains) · \(gigabytes(total))" :
-            "主模型 \(mains) 个 · 辅助模型 \(residents.count - mains) 个 · \(gigabytes(total))")
+          Text(en ? "\(residents.count) resident · Main \(mains) · Auxiliary \(residents.count - mains) · \(gigabytes(total))" :
+            "共 \(residents.count) 个 · 主模型 \(mains) 个 · 辅助模型 \(residents.count - mains) 个 · \(gigabytes(total))")
             .font(.callout).foregroundStyle(.secondary)
         }
         if residents.isEmpty {
@@ -257,7 +288,7 @@ struct Models: View {
     let canChooseCompletion = model.supportsDedicatedCompletion && model.group == "autocomplete" && !model.pinned
     let connected = app.status != nil && app.status?.residencyFresh != false && !app.working
     return DetailRow(en ? "Show or hide model details" : "展开或收起模型详情") {
-      let isIdle = !["loading", "releasing", "waiting", "active"].contains(state)
+      let isIdle = !["loading", "releasing", "waiting", "active", "generating", "retrieving", "ranking", "completing"].contains(state)
       if canChooseCompletion && resident == nil {
         Button(en ? "Set dedicated" : "设为常驻补全") { chooseCompletion(model) }
           .help(en ? "Warm this model in the dedicated completion slot." : "将此模型加载到独立的补全位置。")
@@ -285,19 +316,32 @@ struct Models: View {
       VStack(alignment: .leading, spacing: 7) {
         LabeledContent(en ? "Model ID" : "模型 ID", value: model.name)
         LabeledContent(en ? "Purpose" : "用途", value: model.purpose?.nonempty ?? localized(model.group, en))
-        LabeledContent(en ? "Parameters / quantization" : "参数规模 / 量化精度", value: (model.parameterSize?.nonempty ?? "—") + " / " + (model.quantization?.nonempty ?? "—"))
-        LabeledContent(en ? "Model file" : "模型文件", value: gigabytes(model.bytes, locale: locale))
         LabeledContent(en ? "Runtime memory" : "实际运行内存", value: resident.map { gigabytes($0.size, locale: locale) } ?? "—")
+        LabeledContent(en ? "Estimated runtime memory" : "预计运行内存",
+          value: model.forecast.map { gigabytes($0.runtime, locale: locale) } ?? (en ? "Unknown" : "未知"))
         LabeledContent(en ? "Running context" : "运行上下文", value: resident?.context_length.map(String.init) ?? "—")
-        LabeledContent(en ? "Maximum context" : "最大上下文", value: model.contextLength.map(String.init) ?? "—")
-        LabeledContent(en ? "Capabilities" : "支持能力", value: model.capabilities.joined(separator: ", "))
-        LabeledContent(en ? "Classification" : "模型分类", value: localized(app.role(for: model), en))
-        LabeledContent(en ? "Residency" : "驻留配置", value: model.pinned ? (en ? "Dedicated completion" : "常驻补全") : localized(app.config.workMode ?? "balanced", en))
-        LabeledContent(en ? "Shared weights" : "共享权重", value: model.aliases?.joined(separator: ", ").nonempty ?? "—")
+        LabeledContent(en ? "Residency" : "驻留策略",
+          value: model.pinned ? (en ? "Dedicated completion" : "常驻补全") : localized(model.residency ?? "global", en))
+        LabeledContent(en ? "Last load" : "最近加载耗时", value: model.profile?.loadMs.map { formatDuration($0, locale) } ?? "—")
+        LabeledContent(en ? "Last used" : "最近使用", value: (resident?.idleSince ?? model.profile?.lastUsed).map {
+          Date(timeIntervalSince1970: $0 / 1000).formatted(.dateTime.month().day().hour().minute().locale(locale))
+        } ?? "—")
         LabeledContent(en ? "Priority" : "优先级", value: String(model.priority))
         if let time = durationSince(resident?.residentSince, en) { Text(time) }
         if let reason = app.lastRelease(for: model.name)?.reason {
           LabeledContent(en ? "Last release reason" : "上次释放原因", value: localized(reason, en))
+        }
+        DisclosureGroup(en ? "Technical details" : "高级数据") {
+          LabeledContent(en ? "Parameters / quantization" : "参数规模 / 量化精度",
+            value: (model.parameterSize?.nonempty ?? "—") + " / " + (model.quantization?.nonempty ?? "—"))
+          LabeledContent(en ? "Maximum context" : "最大上下文", value: model.contextLength.map(String.init) ?? "—")
+          LabeledContent(en ? "Estimate context" : "估算使用的上下文", value: model.forecast.map { String($0.context) } ?? "—")
+          LabeledContent(en ? "Estimated load peak" : "预计加载峰值",
+            value: model.forecast.map { gigabytes($0.peak, locale: locale) } ?? "—")
+          LabeledContent(en ? "Observed rise in system memory" : "加载时系统内存增量采样",
+            value: model.profile?.hostDelta.map { gigabytes($0, locale: locale) } ?? "—")
+          LabeledContent(en ? "Capabilities" : "支持能力", value: model.capabilities.joined(separator: ", "))
+          LabeledContent(en ? "Shared weights" : "共享权重", value: model.aliases?.joined(separator: ", ").nonempty ?? "—")
         }
         HStack {
           Button(en ? "Edit model" : "编辑模型") { editing = model }
@@ -340,6 +384,10 @@ struct ModelEditor: View {
   var body: some View {
     let id = app.modelID(model.name)
     let rule = Binding<Rule>(get: { settings.models[id] ?? Rule() }, set: { settings.models[id] = $0 })
+    let selectedGroup = rule.wrappedValue.group ?? model.group
+    let canStay = ["auxiliary", "embedding", "reranker", "autocomplete"].contains(selectedGroup) &&
+      model.bytes > 0 && model.bytes <= 12 * gibibyte && (model.parameters ?? 0) > 0 && (model.parameters ?? 0) <= 14e9
+    let policies = ["global", "prefer", "idle-3", "idle-5", "idle-15", "idle-30", "custom", "immediate"]
     Form {
       Text(model.name).font(.headline)
       TextField(en ? "Display name" : "显示名称", text: Binding(get: { rule.wrappedValue.displayName ?? "" }, set: { rule.wrappedValue.displayName = $0 }))
@@ -355,6 +403,22 @@ struct ModelEditor: View {
           if on { app.selectCompletion(model, in: &settings) }
           else { settings.autocomplete = "" }
         }))
+      }
+      if settings.autocomplete != model.name && !app.legacyService {
+        Picker(en ? "Residency policy" : "驻留策略", selection: Binding(
+          get: { rule.wrappedValue.residency == "always" && !canStay ? "global" : rule.wrappedValue.residency ?? "global" },
+          set: {
+            rule.wrappedValue.residency = $0 == "global" ? nil : $0
+            rule.wrappedValue.idleSeconds = $0 == "custom" ? rule.wrappedValue.idleSeconds ?? 300 : nil
+          }
+        )) {
+          ForEach(policies + (canStay ? ["always"] : []), id: \.self) { Text(localized($0, en)).tag($0) }
+        }
+        if rule.wrappedValue.residency == "custom" {
+          TextField(en ? "Idle seconds (1–86,400)" : "空闲秒数（1–86,400）",
+            value: Binding(get: { rule.wrappedValue.idleSeconds ?? 300 },
+              set: { rule.wrappedValue.idleSeconds = min(86400, max(1, $0)) }), format: .number)
+        }
       }
       HStack { Button(en ? "Cancel" : "取消") { dismiss() }; Spacer()
         Button(en ? "Save" : "保存") { app.save(settings); dismiss() }.keyboardShortcut(.defaultAction) }
@@ -486,6 +550,9 @@ struct Preferences: View {
           } } }
         Button(en ? "Restore default preferences…" : "恢复默认设置…") { confirm = "defaults" }
       }
+      Section(en ? "Version and updates" : "版本与更新") {
+        UpdateControls(en: en)
+      }
       DisclosureGroup(en ? "Advanced" : "高级设置", isExpanded: $advanced) {
         TextField(en ? "Proxy port" : "代理端口", text: $port).disabled(app.installed)
         TextField(en ? "Backend port" : "后端端口", text: $backend).disabled(app.installed)
@@ -493,6 +560,14 @@ struct Preferences: View {
         TextField(en ? "Memory reserve (GB)" : "保留内存（GB）", value: reserveGB,
           format: .number.precision(.fractionLength(2)).locale(locale))
         TextField(en ? "Queue timeout (seconds)" : "排队超时（秒）", value: $config.queueTimeoutSeconds, format: .number)
+        if !app.legacyService {
+          Toggle(en ? "Run tasks serially" : "串行处理任务",
+            isOn: Binding(get: { config.serial == true }, set: { config.serial = $0 ? true : nil }))
+          Text(config.serial == true ?
+            (en ? "Only one task runs at a time." : "同时只执行一个任务。") :
+            (en ? "Verified resident models can run in parallel when memory allows." : "内存允许时，已验证的驻留模型可以并行执行。"))
+            .font(.callout).foregroundStyle(.secondary)
+        }
         ForEach(config.groups.keys.sorted(), id: \.self) { k in
           Toggle(localized(k,en), isOn: Binding(get: { config.groups[k] == 1 }, set: { config.groups[k] = $0 ? 1 : 0 }))
         }
@@ -502,10 +577,12 @@ struct Preferences: View {
         }
         LabeledContent(en ? "Dedicated completion" : "常驻补全模型", value: app.config.autocomplete.nonempty ?? (en ? "Choose in Models" : "可在模型页指定"))
         Button(en ? "Save advanced rules" : "保存高级规则") {
-          var s = app.config; s.reserveGiB = config.reserveGiB; s.groups = config.groups; s.queueTimeoutSeconds = config.queueTimeoutSeconds; app.save(s)
+          var s = app.config; s.reserveGiB = config.reserveGiB; s.groups = config.groups; s.queueTimeoutSeconds = config.queueTimeoutSeconds
+          s.serial = config.serial; app.save(s)
         }
         Text(app.status == nil ? (en ? "Service stopped" : "服务未运行") : (en ? "Service connected" : "服务已连接"))
         if !app.error.isEmpty { Text(decimalCapacityInMessage(app.error)).font(.caption.monospaced()).textSelection(.enabled) }
+        DiagnosisControls(en: en)
         Button(en ? "Show service logs" : "查看服务日志") { NSWorkspace.shared.open(Tool.root) }
         if app.installed { Button(en ? "Disable and restore original Ollama…" : "停用并恢复原 Ollama 服务…") { confirm = "restore" } }
       }
@@ -552,11 +629,6 @@ struct Events: View {
     }
     return filtered.sorted { ($0.last?.at ?? "") > ($1.last?.at ?? "") }
   }
-  func duration(_ ms: Int) -> String {
-    if ms < 1000 { return "\(ms) ms" }
-    if ms < 60000 { return String(format: "%.2f s", Double(ms)/1000) }
-    return String(format: "%.1f min", Double(ms)/60000)
-  }
   func date(_ a: Activity) -> Date? { iso.date(from: a.at) ?? ISO8601DateFormatter().date(from: a.at) }
   private func eventIcon(_ event: String) -> (String, Color) {
     switch event {
@@ -564,6 +636,11 @@ struct Events: View {
     case "loading", "switch-ready", "resident-ready": ("arrow.down.circle", .blue)
     case "releasing", "unloaded": ("arrow.up.circle", .purple)
     case "waiting": ("clock", .orange)
+    case "dispatch": ("play.circle", .blue)
+    case "parallel": ("bolt.horizontal.circle", .blue)
+    case "cancelled": ("xmark.circle", .secondary)
+    case "pressure": ("exclamationmark.circle", .orange)
+    case "recovered": ("checkmark.circle", .green)
     case "error": ("exclamationmark.circle.fill", .red)
     default: ("info.circle", .secondary)
     }
@@ -580,7 +657,7 @@ struct Events: View {
     let releasedNames = released.map { app.title(for: $0) }.joined(separator: ", ")
     return DetailRow(en ? "Show or hide event details" : "展开或收起记录详情") {
       if let ms = event.elapsedMs ?? event.waitMs {
-        Text(duration(ms)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+        Text(formatDuration(ms, locale)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
       }
     } summary: {
       Image(systemName: symbol).font(.title3).foregroundStyle(color).accessibilityHidden(true)
@@ -604,11 +681,15 @@ struct Events: View {
     } details: {
       VStack(alignment: .leading, spacing: 8) {
         ForEach(rows) { item in
-          if item.event == "unloaded", let reason = item.reason {
-            Text(localized(reason, en)).font(.callout).foregroundStyle(.secondary)
-          }
-          Text(decimalCapacityInMessage(String(decoding: (try? JSONEncoder().encode(item)) ?? Data(), as: UTF8.self)))
-            .font(.caption.monospaced()).textSelection(.enabled)
+          VStack(alignment: .leading, spacing: 3) {
+            LabeledContent(localized(item.event, en), value: eventName(item))
+            if let reason = item.reason {
+              Text(decimalCapacityInMessage(localized(reason, en))).foregroundStyle(.secondary)
+            }
+            if let elapsed = item.elapsedMs ?? item.waitMs {
+              Text(formatDuration(elapsed, locale)).foregroundStyle(.secondary).monospacedDigit()
+            }
+          }.font(.callout).textSelection(.enabled)
         }
       }
     }
@@ -619,7 +700,7 @@ struct Events: View {
         searchField(en ? "Search model names" : "搜索模型名称", text: $search)
         Picker(en ? "Type" : "类型", selection: $filter) {
           Text(en ? "All events" : "全部事件").tag("all")
-          ForEach(["loading","resident-ready","releasing","unloaded","finished","waiting","error"], id: \.self) {
+          ForEach(["dispatch","waiting","loading","parallel","finished","cancelled","unloaded","pressure","recovered","fallback","error"], id: \.self) {
             Text(localized($0,en)).tag($0)
           }
         }.labelsHidden().fixedSize().accessibilityLabel(en ? "Event type" : "事件类型")
@@ -657,4 +738,9 @@ struct Events: View {
       }
     }
   }
+}
+
+private func formatDuration(_ ms: Int, _ locale: Locale) -> String {
+  if ms < 1000 { return ms.formatted(.number.locale(locale)) + " ms" }
+  return (Double(ms) / 1000).formatted(.number.precision(.fractionLength(2)).locale(locale)) + " s"
 }

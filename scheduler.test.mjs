@@ -23,9 +23,11 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function setup(t, { stalled = false, delayNewRunner = false, pressure = () => "normal", available = () => 120 * 1024 ** 3, options = {} } = {}) {
+async function setup(t, { stalled = false, delayNewRunner = false, version = "0.40.22",
+  pressure = () => "normal", available = () => 120 * 1024 ** 3, options = {} } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
+  const active = new Set();
   let releaseOld;
   const streamGate = new Promise((resolve) => {
     releaseOld = resolve;
@@ -40,7 +42,7 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
     t,
     createServer(async (req, res) => {
       const json = (value) => res.end(JSON.stringify(value));
-      if (req.url === "/api/version") return json({version:"fixture"});
+      if (req.url === "/api/version") return json({version});
       if (req.url === "/api/tags")
         return json({
           models: [small, first, second, embed, smallAlias, auxiliary].map((name) => ({
@@ -51,7 +53,7 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
         });
       if (req.url === "/api/ps") {
         if (initializing) res.statusCode = 503;
-        return json({ models: [...loaded].map((name) => ({ name, size: 1024 ** 3 })) });
+        return json({ models: [...loaded].map((name) => ({ name, digest: name, size: 1024 ** 3, context_length: 4096 })) });
       }
       const pieces = [];
       for await (const chunk of req) pieces.push(chunk);
@@ -59,16 +61,22 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
       if (req.url === "/api/show")
         return json({
           capabilities: body.model === embed ? ["embedding"] : ["completion"],
-          model_info: { "general.parameter_count": [small, embed, smallAlias, auxiliary].includes(body.model) ? 7e9 : 27e9 },
+          model_info: { "general.parameter_count": [small, embed, smallAlias, auxiliary].includes(body.model) ? 7e9 : 27e9,
+            "general.architecture": "fixture", "fixture.context_length": 4096,
+            "fixture.block_count": 32, "fixture.embedding_length": 2048, "fixture.attention.head_count_kv": 8,
+            "fixture.attention.head_count": 32 },
         });
       if (req.url === "/api/generate" && body.keep_alive === 0 && !body.prompt) {
+        assert.ok(!active.has(body.model), "unload attempted against an active fixture");
         events.push({ unload: body.model });
         if (!stalled) setTimeout(() => loaded.delete(body.model), 130);
         return json({ done_reason: "unload" });
       }
       assert.ok(!([first,second].includes(body.model) && [...loaded].some(name => [first,second].includes(name) && name !== body.model)));
       loaded.add(body.model);
-      events.push({ body, models: [...loaded] });
+      events.push({ body, models: [...loaded], parallelWith: [...active] });
+      active.add(body.model);
+      res.on("close", () => active.delete(body.model));
       if (delayNewRunner && body.model === second) {
         initializing = true;
         markInitializing();
@@ -88,18 +96,20 @@ async function setup(t, { stalled = false, delayNewRunner = false, pressure = ()
     upstream: endpoint,
     autocomplete: small,
     unloadTimeout: 250,
+    recoveryDelay: 80,
     ...options,
     memory: async () => ({ available: available(), total: 128 * 1024 ** 3, pressure: pressure() }),
     log() {},
   });
   const gateway = await listen(t, scheduler);
-  const post = (path, body) =>
-    fetch(gateway + path, { method: "POST", body: JSON.stringify(body) });
+  const post = (path, body, signal) =>
+    fetch(gateway + path, { method: "POST", body: JSON.stringify(body), signal });
   return { loaded, events, post, releaseOld, newRunner, maintain: scheduler.maintain, control: scheduler.control };
 }
 
 test("a second large request waits for the first stream and for confirmed unload", async (t) => {
   const { loaded, events, post, releaseOld } = await setup(t);
+  await (await post("/api/generate", { model: small, prompt: "warm" })).text();
   const stream = await post("/v1/chat/completions", { model: first, stream: true });
   const next = post("/v1/chat/completions", { model: second, reasoning_effort: "max" });
   const autocomplete = await post("/api/generate", { model: small, prompt: "prefix" });
@@ -143,14 +153,18 @@ test("an uninstalled name cannot evict the active model", async (t) => {
   assert.deepEqual(events, []);
 });
 
-test("warm autocomplete does not depend on /api/ps during another model's initialization", async (t) => {
-  const { post, newRunner, releaseOld } = await setup(t, { delayNewRunner: true });
+test("a cold allocation holds new dispatch when Ollama cannot confirm runner inventory", async (t) => {
+  const { post, newRunner, releaseOld, events } = await setup(t, { delayNewRunner: true });
+  await (await post("/api/generate", { model: small, prompt: "warm" })).text();
   const chat = post("/api/chat", { model: second, messages: [] });
   await newRunner;
-  const result = await post("/api/generate", { model: small, prompt: "prefix" });
+  const completion = post("/api/generate", { model: small, prompt: "prefix" });
+  await delay(25);
+  assert.ok(!events.some(event => event.body?.prompt === "prefix"));
+  releaseOld();
+  const result = await completion;
   assert.equal(result.status, 200);
   assert.equal((await result.json()).response, "OK");
-  releaseOld();
   assert.equal((await chat).status, 200);
 });
 
@@ -192,21 +206,91 @@ test("concurrent first requests wait for the backend without replaying inference
 
 test("critical pressure does not interrupt a stream and releases completion last", async t => {
   let level = "normal";
-  const { post, loaded, events, releaseOld, maintain } = await setup(t, {pressure: () => level});
+  let now = Date.now();
+  const { post, loaded, events, releaseOld, maintain } = await setup(t, {
+    pressure: () => level, options: { clock: () => now },
+  });
+  await (await post("/api/embed", {model: embed, input: "fixture"})).text();
   const stream = await post("/api/chat", {model: first, stream: true});
   level = "critical";
   await maintain();
-  assert.deepEqual([...loaded], [small, first]);
+  assert.deepEqual([...loaded], [first]);
+  assert.deepEqual(events.filter(row => row.unload).map(row => row.unload), [embed, small]);
   releaseOld();
   await stream.text();
   await delay(10);
   await maintain();
   assert.deepEqual([...loaded], []);
-  assert.deepEqual(events.filter(row => row.unload).map(row => row.unload), [first, small]);
+  assert.deepEqual(events.filter(row => row.unload).map(row => row.unload), [embed, small, first]);
   level = "normal";
+  await maintain();
+  assert.ok(!loaded.has(small));
+  now += 15_100;
   await maintain();
   for (let i = 0; i < 30 && !loaded.has(small); i++) await delay(10);
   assert.ok(loaded.has(small));
+});
+
+test("verified warm main, embedding and completion runners execute concurrently", async t => {
+  const { post, events, releaseOld, control } = await setup(t);
+  const chat = { model: first, messages: [] };
+  const vector = { model: embed, input: "retrieve" };
+  const completion = { model: small, prompt: "code" };
+  for (const [path, body] of [["/api/chat", chat], ["/api/embed", vector], ["/api/generate", completion]]) {
+    assert.equal((await post(path, body)).status, 200);
+  }
+  const stream = await post("/api/chat", { ...chat, stream: true });
+  const retrieval = await post("/api/embed", { ...vector, stream: true });
+  assert.equal((await post("/api/generate", completion)).status, 200);
+  assert.deepEqual(events.at(-1).parallelWith, [first, embed]);
+  const status = await control["GET /status"]();
+  assert.equal(status.execution.active, 2);
+  releaseOld();
+  await Promise.all([stream.text(), retrieval.text()]);
+});
+
+test("an unqualified backend serializes verified warm runners", async t => {
+  const { post, events, releaseOld, control } = await setup(t, { version: "99.0.0" });
+  for (const [path, body] of [["/api/chat", {model: first}], ["/api/embed", {model: embed, input: "query"}]])
+    assert.equal((await post(path, body)).status, 200);
+  const stream = await post("/api/chat", { model: first, stream: true });
+  const request = post("/api/embed", { model: embed, input: "serial" });
+  await delay(20);
+  assert.ok(!events.some(event => event.body?.input === "serial"));
+  assert.equal((await control["GET /status"]()).execution.mode, "unsupported-backend");
+  releaseOld();
+  assert.equal((await request).status, 200);
+  await stream.text();
+});
+
+test("cancelling a cold load keeps its reservation until the backend answers", async t => {
+  const { post, events, newRunner, releaseOld, control } = await setup(t, { delayNewRunner: true });
+  const cancel = new AbortController();
+  const cancelled = assert.rejects(post("/api/chat", {model: second}, cancel.signal), { name: "AbortError" });
+  await newRunner;
+  cancel.abort();
+  await cancelled;
+  const next = post("/api/embed", {model: embed, input: "wait"});
+  await delay(20);
+  assert.ok(!events.some(event => event.body?.model === embed));
+  assert.ok((await control["GET /status"]()).execution.reservedBytes > 0);
+  releaseOld();
+  assert.equal((await next).status, 200);
+});
+
+test("per-model timers apply without locking a preferred main model", async t => {
+  let now = Date.now();
+  const config = { ...defaults(), workMode: "performance", idleSeconds: -1, autocomplete: small,
+    models: { [first]: {residency: "prefer"}, [embed]: {residency: "custom", idleSeconds: 2},
+      [auxiliary]: {group: "auxiliary", residency: "always"} } };
+  const {post, loaded, maintain} = await setup(t, {options: {store:{get: () => config}, clock: () => now}});
+  assert.equal((await post("/api/embed", {model: embed, input: "temporary"})).status, 200);
+  assert.equal((await post("/api/generate", {model: auxiliary, prompt: "keep"})).status, 200);
+  now += 3000;
+  await maintain();
+  assert.deepEqual([...loaded], [small, first, auxiliary]);
+  assert.equal((await post("/api/chat", {model: second})).status, 200);
+  assert.deepEqual([...loaded], [small, auxiliary, second]);
 });
 
 for (const [mode, seconds] of [["eco", 180], ["balanced", 900], ["performance", -1]]) {

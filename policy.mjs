@@ -1,6 +1,7 @@
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { createRequire } from "node:module";
 
 const execute = promisify(execFile);
 export const GiB = 1024 ** 3;
@@ -19,6 +20,13 @@ export function key(name) {
 }
 
 export const residencySeconds = { eco: 180, balanced: 900, performance: -1 };
+const idleRules = { immediate: 0, "idle-3": 180, "idle-5": 300, "idle-15": 900, "idle-30": 1800 };
+
+export function idleSeconds(model, config) {
+  if (model?.protected || model?.residency === "always") return -1;
+  if (model?.residency === "custom") return config.models[key(model.name)].idleSeconds;
+  return idleRules[model?.residency] ?? residencySeconds[config.workMode];
+}
 
 export function migrateSettings(value) {
   if (value.workMode !== undefined) return validate(value);
@@ -47,7 +55,7 @@ function record(value) {
   return value && typeof value === "object" && !Array.isArray(value);
 }
 export function validate(config) {
-  if (!record(config) || Object.keys(config).some((k) => !Object.hasOwn(defaults(), k)))
+  if (!record(config) || Object.keys(config).some((k) => k !== "serial" && !Object.hasOwn(defaults(), k)))
     throw new PolicyError(400, "Unknown setting");
   // Keep the legacy field round-trippable for rollback. Admission is memory based.
   bounded(config.maxResident, 1, 2, "maxResident");
@@ -56,6 +64,8 @@ export function validate(config) {
     throw new PolicyError(400, "Unknown work mode");
   config.idleSeconds = residencySeconds[config.workMode];
   bounded(config.queueTimeoutSeconds, 1, 86400, "queueTimeoutSeconds");
+  if (config.serial !== undefined && typeof config.serial !== "boolean")
+    throw new PolicyError(400, "Invalid parallel execution setting");
   if (
     typeof config.autocomplete !== "string" ||
     config.autocomplete.length > 256
@@ -79,7 +89,8 @@ export function validate(config) {
       id !== key(id) ||
       id.length > 256 ||
       Object.hasOwn(Object.prototype, id) ||
-      Object.keys(rule).some((k) => !["group", "pinned", "priority", "displayName", "purpose"].includes(k))
+      Object.keys(rule).some((k) =>
+        !["group", "pinned", "priority", "displayName", "purpose", "residency", "idleSeconds"].includes(k))
     )
       throw new PolicyError(400, "Invalid model rule");
     for (const field of ["displayName", "purpose"]) {
@@ -91,11 +102,23 @@ export function validate(config) {
     if (rule.priority !== undefined) bounded(rule.priority, 0, 9, "priority");
     if (rule.pinned !== undefined && typeof rule.pinned !== "boolean")
       throw new PolicyError(400, "Invalid pin");
+    if (rule.residency !== undefined && !["global", "prefer", "always", "custom", ...Object.keys(idleRules)].includes(rule.residency))
+      throw new PolicyError(400, "Invalid model residency rule");
+    if (rule.residency === "custom" || rule.idleSeconds !== undefined)
+      bounded(rule.idleSeconds, 1, 86400, "model idle seconds");
   }
   return config;
 }
 
-// Read only on demand. Free + inactive is an admission estimate, not physical footprint.
+let nativeMemory;
+if (process.platform === "darwin") {
+  try { nativeMemory = createRequire(import.meta.url)("./memory-monitor.node"); } catch { /* Source checkout or older runtime. */ }
+}
+export function watchMemory(callback) {
+  return nativeMemory?.watch(callback);
+}
+
+// Available is conservative admission headroom, distinct from the Home gauge.
 let pendingMemory,
   lastMemory,
   sampledAt = 0;
@@ -106,24 +129,33 @@ export async function macMemory(fresh = false) {
   if (!pendingMemory)
     pendingMemory = (async () => {
       const opts = { timeout: 3000, env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" } };
-      const [vm, pressure] = await Promise.all([
+      const reading = nativeMemory?.sample();
+      if (reading && Number.isFinite(reading.available) && reading.pressure !== "unknown") {
+        sampledAt = Date.now();
+        return (lastMemory = reading);
+      }
+      const [vm, pressure, swap] = await Promise.all([
         execute("/usr/bin/vm_stat", [], opts),
         execute("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], opts),
+        execute("/usr/sbin/sysctl", ["-n", "vm.swapusage"], opts).catch(() => null),
       ]);
       const number = (regex) => Number(regex.exec(vm.stdout)?.[1]);
       const page = number(/page size of (\d+)/);
       const total = os.totalmem();
+      const compressed = page * number(/Pages occupied by compressor:\s+(\d+)/);
       const used = page * (
         Math.max(0, number(/Anonymous pages:\s+(\d+)/) - number(/Pages purgeable:\s+(\d+)/)) +
-        number(/Pages wired down:\s+(\d+)/) + number(/Pages occupied by compressor:\s+(\d+)/)
-      );
+        number(/Pages wired down:\s+(\d+)/)
+      ) + compressed;
       const reclaimable = page * (number(/Pages free:\s+(\d+)/) + number(/Pages inactive:\s+(\d+)/));
       const available = Math.max(0, Math.min(reclaimable, total - used));
       const level = { 1: "normal", 2: "warning", 4: "critical" }[pressure.stdout.trim()];
       if (!Number.isFinite(available) || !level)
         throw new PolicyError(503, "Cannot measure system memory");
       sampledAt = Date.now();
-      return (lastMemory = { total, used, available, pressure: level });
+      const usedSwap = /used\s*=\s*([\d.]+)([KMG])/i.exec(swap?.stdout ?? "");
+      return (lastMemory = { total, used, available, pressure: level, compressed,
+        swap: usedSwap ? Number(usedSwap[1]) * 1024 ** "KMG".indexOf(usedSwap[2].toUpperCase()) * 1024 : undefined });
     })().finally(() => {
       pendingMemory = undefined;
     });
@@ -161,6 +193,17 @@ export function classify(tag, show, config) {
   const headSize = n("attention.head_count")
     ? n("embedding_length") / n("attention.head_count")
     : 0;
+  const blocks = n("block_count");
+  const layerHeads = info[architecture + ".attention.head_count_kv"];
+  const splitHeads = Array.isArray(layerHeads) && layerHeads.length === blocks &&
+    layerHeads.every(count => Number.isSafeInteger(count) && count >= 0 && count <= 65536);
+  const kvHeads = splitHeads ? layerHeads.reduce((sum, count) => sum + count, 0) :
+    blocks * n("attention.head_count_kv");
+  const recurrentLayers = splitHeads ? layerHeads.filter(count => count === 0).length : 0;
+  const recurrentBytes = recurrentLayers * 4 * (
+    n("ssm.inner_size") * n("ssm.state_size") +
+    n("ssm.conv_kernel") * (n("ssm.inner_size") + 2 * n("ssm.group_count") * n("ssm.state_size"))
+  );
   return {
     name: tag.name,
     digest: tag.digest,
@@ -169,7 +212,9 @@ export function classify(tag, show, config) {
     group,
     role,
     format: tag.details?.format,
-    servingContext: show.servingContext || undefined,
+    attentionLayout: show.attentionLayout,
+    servingContext: show.servingContext || n("context_length_serving") || undefined,
+    residency: override.residency === "always" && role === "llm" ? "global" : override.residency ?? "global",
     protected: protectedModel,
     pinned: protectedModel,
     displayName: override.displayName?.trim() || tag.name.split(":")[0].replace(/[-_]+/g, " "),
@@ -182,8 +227,9 @@ export function classify(tag, show, config) {
     priority: override.priority ?? 4,
     capabilities,
     width: n("embedding_length"),
-    blocks: n("block_count"),
-    heads: n("attention.head_count_kv"),
+    blocks,
+    kvHeads,
+    recurrentBytes,
     keyLength: n("attention.key_length") || headSize,
     valueLength: n("attention.value_length") || headSize,
   };
@@ -193,23 +239,36 @@ export function runnerLimit(total = os.totalmem()) {
   return total <= 32 * GiB ? 4 : total <= 64 * GiB ? 6 : 8;
 }
 
-export function estimateMemory(model, { context = 0, operation, resident, observed = 0 } = {}) {
-  if (resident && (!context || context <= (resident.context_length ?? 0))) return 0;
+export function predictedMemory(model, { context = 0, operation, observed = 0, samples = 0,
+  defaultContext = 0, parallel = 1, batch = 0 } = {}) {
   if (!(model.bytes > 0)) throw new PolicyError(503, "Model size unavailable");
-  const tokens = context || model.servingContext || Math.min(model.contextLength || 32768, 32768);
-  const headWidth = model.heads * (model.keyLength + model.valueLength);
+  const tokens = Math.min(context || model.servingContext || defaultContext || 32768, model.contextLength || Infinity);
+  const headWidth = (model.kvHeads || 0) * ((model.keyLength || 0) + (model.valueLength || 0));
   const vectorWork = ["embedding", "reranker"].includes(operation ?? model.role);
-  const kv = vectorWork ? 0 :
-    tokens * model.blocks * (headWidth || 2 * model.width) * 2;
-  if (!kv && context > 8192 && !observed && !vectorWork)
+  const layout = model.attentionLayout;
+  const contextBytes = layout
+    ? (tokens * layout.fullWidth + Math.min(tokens, layout.window) * layout.slidingWidth) * 2 +
+      layout.linear * (GiB / 32)
+    : tokens * (headWidth || (model.blocks || 0) * 2 * (model.width || 0)) * 2 + (model.recurrentBytes || 0);
+  const kv = vectorWork ? 0 : Math.max(1, parallel) * contextBytes;
+  if (!kv && tokens > 8192 && !observed && !vectorWork)
     throw new PolicyError(503, "Insufficient metadata for this context length");
-  // Runtime telemetry can exceed the on-disk footprint and includes the actual
-  // runner allocation. Allow a separate overhead margin for a cold load.
-  const estimate = Math.max(
-    observed,
-    model.bytes * 1.1 + Math.max(kv, model.bytes * 0.1, 256 * 1024 ** 2),
-  );
-  return Math.max(0, estimate - (resident?.size ?? 0));
+  const base = model.bytes * 1.08 + Math.max(kv, model.bytes * 0.08, GiB / 4);
+  // Only an exact model, runner configuration and context profile is eligible
+  // to calibrate this estimate. Never budget below the measured runner.
+  const runtime = Math.max(samples >= 3 ? base * 0.9 : base, observed * (samples >= 3 ? 1.06 : 1.12));
+  const transient = Math.max(GiB / 4, runtime * 0.06, batch * (model.width || 0) * 16);
+  const peak = runtime + transient;
+  if (!Number.isSafeInteger(Math.ceil(peak))) throw new PolicyError(503, "Cannot verify memory estimate");
+  return { runtime: Math.ceil(runtime), peak: Math.ceil(peak), context: tokens };
+}
+
+export function estimateMemory(model, options = {}) {
+  if (options.resident && !options.reload &&
+      (!options.context || options.context <= (options.resident.context_length ?? 0))) return 0;
+  // A reload may overlap the old allocation. Do not credit that allocation
+  // until the scheduler explicitly removes it and remeasures headroom.
+  return predictedMemory(model, options).peak;
 }
 
 export function admit(model, host, config, options = {}) {
@@ -223,7 +282,7 @@ export function admit(model, host, config, options = {}) {
   if (need > host.available)
     throw new PolicyError(
       507,
-      `Insufficient memory: estimated ${(need / GiB).toFixed(1)} GiB including reserve, ${(host.available / GiB).toFixed(1)} GiB available`,
+      `Insufficient memory: estimated ${(need / 1e9).toFixed(1)} GB including reserve, ${(host.available / 1e9).toFixed(1)} GB available`,
     );
 }
 
@@ -231,5 +290,6 @@ export function evictionOrder(rows) {
   const order = { auxiliary: 0, autocomplete: 0, embedding: 1, reranker: 1, llm: 2 };
   const tier = entry => entry.protected ? 3 : (order[entry.role] ?? 2);
   return [...rows].sort((a, b) =>
-    tier(a) - tier(b) || a.priority - b.priority || a.lastUsed - b.lastUsed);
+    tier(a) - tier(b) || Number(Boolean(a.preferred)) - Number(Boolean(b.preferred)) ||
+    a.priority - b.priority || a.lastUsed - b.lastUsed);
 }

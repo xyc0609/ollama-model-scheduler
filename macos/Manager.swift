@@ -5,6 +5,7 @@ import UserNotifications
 struct Host: Decodable {
   var total, available: Double
   var pressure: String
+  var recovering: Bool?
 }
 struct Resident: Decodable, Identifiable {
   var name: String
@@ -27,6 +28,8 @@ struct Rule: Codable {
   var pinned: Bool?
   var displayName, purpose: String?
   var priority: Int?
+  var residency: String?
+  var idleSeconds: Int?
 }
 struct Settings: Codable {
   var maxResident = 2, reserveGiB = 8, idleSeconds = 900, queueTimeoutSeconds = 180
@@ -34,15 +37,33 @@ struct Settings: Codable {
   var autocomplete = ""
   var groups = ["llm": 1, "autocomplete": 1, "embedding": 1, "reranker": 1, "auxiliary": 1]
   var models = [String: Rule]()
+  var serial: Bool?
 }
 struct Activity: Codable, Identifiable {
   var at, event: String
-  var model, reason, group, requestId: String?
+  var model, reason, group, requestId, operation, pressure: String?
   var status: Int?
   var models: [String]?
   var elapsedMs, waitMs: Int?
   var available: Double?
-  var id: String { at + event + (model ?? "") }
+  var id: String { at + event + (requestId ?? "") + (model ?? "") + (models ?? []).joined(separator: ",") }
+}
+struct TaskStatus: Decodable, Identifiable {
+  var id, model, operation, state: String
+  var reason: String?
+}
+struct ExecutionStatus: Decodable {
+  var mode: String
+  var active, waiting: Int
+  var tasks: [TaskStatus]
+}
+struct Forecast: Decodable {
+  var runtime, peak: Double
+  var context: Int
+}
+struct ModelProfile: Decodable {
+  var loadMs, context, failures: Int?
+  var lastUsed, hostDelta, errorBytes: Double?
 }
 struct Status: Decodable {
   var memory: Host
@@ -54,6 +75,7 @@ struct Status: Decodable {
   var activeRequests: Int?
   var phases: [String:String]?
   var startupProblem: String?
+  var execution: ExecutionStatus?
 }
 struct Model: Decodable, Identifiable {
   var name, group: String
@@ -66,6 +88,9 @@ struct Model: Decodable, Identifiable {
   var parameters: Double?
   var capabilities: [String]
   var bytes: Double
+  var residency: String?
+  var forecast: Forecast?
+  var profile: ModelProfile?
   var id: String { name }
   var supportsDedicatedCompletion: Bool {
     let count = parameters ?? 0
@@ -101,9 +126,9 @@ enum Tool {
       return bytes
     }.value
   }
-  static func request(_ route: String, body: Data? = nil) async throws -> Data {
+  static func request(_ route: String, body: Data? = nil, timeout: Int = 240) async throws -> Data {
     var args = [
-      "--silent", "--show-error", "--fail-with-body", "--max-time", "240", "--unix-socket",
+      "--silent", "--show-error", "--fail-with-body", "--max-time", String(timeout), "--unix-socket",
       root.appendingPathComponent("control.sock").path, "http://localhost" + route,
     ]
     if let body {
@@ -146,12 +171,50 @@ func localized(_ code: String, _ en: Bool) -> String {
     "manual-release": ["手动释放", "Manual release"], "main-limit": ["已达到主模型上限", "Main model limit"],
     "service-stop": ["服务停止", "Service stopped"], "backend-release": ["Ollama 释放", "Released by Ollama"],
     "completion-changed": ["更换补全模型", "Completion model changed"],
+    "task-complete": ["任务完成后释放", "Release after task"],
     "resident-ready": ["已就绪", "Ready"],
     "admitted": ["已通过内存检查", "Memory check passed"], "dispatch": ["开始处理任务", "Task started"],
     "loading": ["正在加载", "Loading"], "switch-ready": ["已就绪", "Ready"], "finished": ["任务完成", "Task completed"],
     "unloaded": ["已释放内存", "Memory released"], "releasing": ["卸载中", "Releasing"],
     "waiting": ["等待执行", "Waiting"], "error": ["异常", "Issue"], "ready": ["已就绪", "Ready"],
-    "active": ["正在使用", "In use"], "cold": ["未加载", "Unloaded"], "unknown": ["等待确认", "Awaiting status"]
+    "active": ["正在使用", "In use"], "cold": ["未加载", "Unloaded"], "unknown": ["等待确认", "Awaiting status"],
+    "generating": ["正在生成", "Generating"], "retrieving": ["正在检索", "Retrieving"],
+    "completing": ["正在补全", "Completing"], "ranking": ["正在重排序", "Reranking"],
+    "idle-resident": ["空闲驻留", "Resident and idle"], "preparing": ["准备执行", "Preparing"],
+    "parallel": ["并行执行", "Parallel scheduling"], "cancelled": ["任务已取消", "Task cancelled"],
+    "fallback": ["切换为串行调度", "Switched to serial scheduling"],
+    "pressure": ["内存压力升高", "Memory pressure increased"], "recovered": ["已恢复", "Recovered"],
+    "memory-recovered": ["内存已恢复", "Memory recovered"], "backend-reconnected": ["已重新连接 Ollama", "Ollama reconnected"],
+    "backend-busy": ["Ollama 暂时繁忙，使用串行调度", "Ollama is busy. Scheduling is serial."],
+    "unsupported-backend": ["当前 Ollama 版本使用串行调度", "This Ollama version uses serial scheduling"],
+    "manual-serial": ["已启用串行调度", "Serial scheduling is enabled"],
+    "memory-unavailable": ["无法读取内存状态", "Memory reading unavailable"],
+    "memory-check-failed": ["暂时无法完成内存检查", "Memory check temporarily unavailable"],
+    "lane-busy": ["等待同类任务或同一模型完成", "Waiting for the task on this lane or model"],
+    "waiting-for-idle": ["等待活动任务完成后调整模型", "Waiting to change residency after active tasks finish"],
+    "model-preparing": ["等待模型加载或释放确认", "Waiting for a model load or release to finish"],
+    "model-cooldown": ["等待模型释放后的缓冲期", "Waiting for the model cooldown"],
+    "load-unconfirmed": ["Ollama 未确认上一次加载", "Ollama has not confirmed the previous load"],
+    "load-reconciled": ["已恢复模型加载状态", "Model loading state recovered"],
+    "interrupted-load": ["网关恢复后清理中断的加载", "Interrupted load cleaned up after recovery"],
+    "completion-retry": ["补全模型会在内存可用时重试", "Completion will retry when memory is available"],
+    "service-busy": ["等待服务准备完成", "Waiting for the service to finish preparation"],
+    "global": ["跟随全局模式", "Follow global mode"], "prefer": ["优先保留", "Prefer keeping resident"],
+    "always": ["持续驻留", "Keep resident"], "immediate": ["任务完成后释放", "Release after each task"],
+    "idle-3": ["空闲 3 分钟后释放", "Release after 3 minutes idle"],
+    "idle-5": ["空闲 5 分钟后释放", "Release after 5 minutes idle"],
+    "idle-15": ["空闲 15 分钟后释放", "Release after 15 minutes idle"],
+    "idle-30": ["空闲 30 分钟后释放", "Release after 30 minutes idle"],
+    "custom": ["自定义空闲时间", "Custom idle time"],
+    "healthy": ["正常", "Healthy"], "idle": ["待命", "Idle"], "free": ["空闲", "Free"],
+    "owned": ["由本服务使用", "Owned by this service"], "unverified": ["尚未确认", "Unconfirmed"],
+    "unconfigured": ["未配置", "Unconfigured"], "unavailable": ["未响应", "Unavailable"],
+    "job-mismatch": ["注册状态或配置需检查", "Check registration or configuration"],
+    "port-conflict": ["端口由其他进程占用", "Port owned by another process"],
+    "long-task": ["有任务超过两分钟", "A task is older than two minutes"],
+    "recent-failures": ["存在近期加载异常", "Recent load failures"],
+    "initialization": ["模型初始化异常", "Model initialization issue"],
+    "configuration": ["模型配置异常", "Model configuration issue"]
   ]
   return names[code]?[en ? 1 : 0] ?? code
 }
@@ -211,21 +274,21 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
     let installation = saved("installation.json", Installation.self)
-    legacyService = installed && (installation?.version ?? 0) < 4
+    legacyService = installed && (installation?.version ?? 0) < 5
     displayMemory = DisplayMemory.read()
     startup = installation?.startup
       ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())
     if let local = saved("settings.json", Settings.self) { config = local }
     let en = UserDefaults.standard.object(forKey: "English") as? Bool ?? !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")
     do {
-      status = try await JSONDecoder().decode(Status.self, from: Tool.request("/status"))
+      status = try await JSONDecoder().decode(Status.self, from: Tool.request("/status", timeout: 4))
       if let current = status?.settings { config = current }
       if status?.startupProblem != nil {
         notifyIssue(en ? "Check the selected completion model and available memory in Settings." : "请在设置中检查常驻补全模型和可用内存。")
       } else { notifyIssue("") }
       if include || models.isEmpty {
         if let updated = try? await JSONDecoder().decode(
-          [Model].self, from: Tool.request("/models"))
+          [Model].self, from: Tool.request("/models", timeout: 15))
         {
           models = updated
         }
@@ -347,6 +410,20 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     guard let s = status else { return "unknown" }
     let id = modelID(name)
     if let phase = s.phases?[id] { return phase }
+    if let execution = s.execution {
+      if let task = execution.tasks.first(where: { modelID($0.model) == id && $0.state == "running" }) {
+        switch task.operation {
+        case "embedding": return "retrieving"
+        case "reranker": return "ranking"
+        case "completion": return "completing"
+        default: return "generating"
+        }
+      }
+      if s.residencyFresh == false { return "unknown" }
+      if resident(name) != nil { return "idle-resident" }
+      if execution.tasks.contains(where: { modelID($0.model) == id }) { return "waiting" }
+      return "cold"
+    }
     if [s.queue.active, s.autocompleteQueue.active].compactMap({ $0 }).map(modelID).contains(id) {
       return s.residencyFresh != false && resident(name) == nil ? "waiting" : "active"
     }
@@ -392,6 +469,9 @@ struct Console: View {
   @AppStorage("selectedPage") var page: Page = .dashboard
   @Environment(\.scenePhase) var phase
   @Environment(\.accessibilityReduceMotion) var reduceMotion
+  @State private var confirmServiceUpdate = false
+  @StateObject private var updates = ReleaseUpdates()
+  @AppStorage("updateReminders") private var updateReminders = false
   var body: some View {
     NavigationSplitView {
       List(Page.allCases, selection: Binding<Page?>(get: { page }, set: { if let p = $0 { page = p } })) { p in Label(p.title(en), systemImage: p.icon).tag(p) }
@@ -414,9 +494,7 @@ struct Console: View {
           .help(en ? "Refresh" : "刷新")
         }
         if app.legacyService {
-          Button(en ? "Update background service" : "更新后台服务") {
-            app.act { _ = try await Tool.service(["upgrade"]) }
-          }
+          Button(en ? "Update background service…" : "更新后台服务…") { confirmServiceUpdate = true }
         }
         if !app.error.isEmpty {
           HStack {
@@ -449,21 +527,30 @@ struct Console: View {
       .padding(.vertical, 16)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }.frame(minWidth: 640, minHeight: 450)
+      .environmentObject(updates)
+      .alert(en ? "Update the background service?" : "更新后台服务？", isPresented: $confirmServiceUpdate) {
+        Button(en ? "Cancel" : "取消", role: .cancel) {}
+        Button(en ? "Update service" : "更新服务") { app.act { _ = try await Tool.service(["upgrade"]) } }
+      } message: {
+        Text(en ? "The scheduler checks for active requests, backs up the existing installation and preserves your startup method." :
+          "调度器会先确认没有活动任务，再备份现有安装，并保留你的启动方式。")
+      }
       .environment(\.locale, Locale(identifier: en ? "en" : "zh_CN"))
       .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
-      .task(id: phase) {
+      .task(id: "\(phase)-\(page)") {
         guard phase == .active else { return }
-        await app.refresh(models: true)
-        var lastRefresh = Date.now
+        await app.refresh(models: page == .models)
         while !Task.isCancelled {
-          try? await Task.sleep(for: .milliseconds(750))
-          let busy = app.workingModel || !(app.status?.phases?.isEmpty ?? true)
+          let state = app.status?.execution
+          let busy = app.workingModel || !(app.status?.phases?.isEmpty ?? true) ||
+            (state?.active ?? 0) + (state?.waiting ?? 0) > 0
+          try? await Task.sleep(for: .milliseconds(busy ? 1000 : 5000))
           guard !Task.isCancelled else { break }
-          if busy || Date.now.timeIntervalSince(lastRefresh) >= 5 {
-            await app.refresh()
-            lastRefresh = .now
-          }
+          await app.refresh()
         }
+      }
+      .task(id: updateReminders && phase == .active) {
+        if updateReminders && phase == .active { await updates.checkIfDue(english: en) }
       }
   }
 }
