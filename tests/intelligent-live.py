@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Ollama Residency Scheduler.app"
@@ -29,7 +30,9 @@ CODE = os.getenv("ORS_COMPLETION", "qwen2.5-coder:7b-base")
 EMBED = os.getenv("ORS_EMBEDDING", "bge-m3:latest")
 LONG = os.getenv("ORS_CONTEXT_MODEL", "qwen3-coder-next:80b-a3b-q4_K_M")
 SAMPLES = int(os.getenv("ORS_SAMPLES", "12"))
-SYSTEMS = set(os.getenv("ORS_SYSTEMS", "native,2.1.3,2.2.0").split(","))
+BASELINE_VERSION = os.getenv("ORS_BASELINE_VERSION", "2.1.3")
+CANDIDATE_VERSION = os.getenv("ORS_CANDIDATE_VERSION", "2.2.0")
+SYSTEMS = set(os.getenv("ORS_SYSTEMS", f"native,{BASELINE_VERSION},{CANDIDATE_VERSION}").split(","))
 GIB = 1 << 30
 
 
@@ -193,7 +196,7 @@ def benchmark(label, front, back, process=None, profile=None):
             "completion_before_generation_end": code_result["end"] < long["end"],
             "model_tokens": long["tokens"], "batch_tasks_per_s": round(3 / (time.perf_counter() - started), 3),
         })
-    if label == "2.2.0":
+    if label == CANDIDATE_VERSION:
         assert all(row["embedding_before_generation_end"] and row["completion_before_generation_end"] for row in overlaps)
         stream(front, "/api/chat", chat(length=384), cancel=True)
         wait_until(lambda: control(profile, "diagnostics")["active"] == 0)
@@ -216,7 +219,7 @@ def benchmark(label, front, back, process=None, profile=None):
 def context_forecast(native, resources_dir):
     if LONG not in {item["name"] for item in api(native, "/api/tags")["models"]}:
         report(long_context="model-not-installed")
-        return
+        return None
     tag = next(item for item in api(native, "/api/tags")["models"] if item["name"] == LONG)
     detail = api(native, "/api/show", {"model": LONG})
     script = """
@@ -234,7 +237,37 @@ def context_forecast(native, resources_dir):
     """
     observation = subprocess.check_output(["node", "--input-type=module", "-e", script], input=json.dumps(
         {"tag": tag, "detail": detail}), cwd=resources_dir, text=True, timeout=10)
-    report(long_context=json.loads(observation))
+    reading = json.loads(observation)
+    report(long_context=reading)
+    return reading
+
+
+def verify_long_context(front, back, resources_dir):
+    for name in inventory(back):
+        if name != CODE:
+            api(front, "/api/generate", {"model": name, "keep_alive": 0, "stream": False})
+    measured = context_forecast(back, resources_dir)
+    if measured is None:
+        return
+    estimate = measured["estimate"]
+    headroom = measured["host"]["available"]
+    viable = measured["host"]["pressure"] == "normal" and headroom >= estimate["peak"] + 12 * GIB + 2 * GIB
+    if not viable:
+        report(long_context_live="skipped for measured headroom", peak=estimate["peak"], available=headroom)
+        return
+    try:
+        response = api(front, "/api/generate", {"model": LONG, "prompt": "Return OK.", "stream": False,
+            "options": {"num_ctx": 262144, "num_predict": 2, "temperature": 0}}, timeout=240)
+    except urllib.error.HTTPError as error:
+        if error.code not in (503, 507):
+            raise
+        report(long_context_live="safely refused", status=error.code)
+        return
+    runner = inventory(back)[LONG]
+    assert runner["context_length"] == 262144 and response.get("eval_count", 0) > 0
+    report(long_context_live="completed", requested=262144, actual=runner["context_length"],
+           runner_bytes=runner["size"], predicted_runtime=estimate["runtime"],
+           estimated_peak=estimate["peak"], eval_count=response["eval_count"])
 
 
 def main():
@@ -259,7 +292,7 @@ def main():
                 raise RuntimeError("Insufficient measured headroom for the isolated comparison")
             report(backend_version=version, started=datetime.now(timezone.utc).isoformat())
             context_forecast(back, CANDIDATE / "Contents/Resources")
-            for label, app in [("native", None), ("2.1.3", BASELINE), ("2.2.0", CANDIDATE)]:
+            for label, app in [("native", None), (BASELINE_VERSION, BASELINE), (CANDIDATE_VERSION, CANDIDATE)]:
                 if label not in SYSTEMS:
                     continue
                 if app is None:
@@ -281,6 +314,8 @@ def main():
                         wait_until(lambda: api(front, "/api/version", timeout=2))
                         wait_until(lambda: CODE in inventory(back))
                         benchmark(label, front, back, gateway, profile)
+                        if label == CANDIDATE_VERSION and os.getenv("ORS_LIVE_LONG") == "1":
+                            verify_long_context(front, back, app / "Contents/Resources")
                 clear(back)
 
 

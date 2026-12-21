@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   readFileSync,
+  readSync,
   writeFileSync,
   copyFileSync,
   mkdirSync,
@@ -14,6 +15,7 @@ import {
 } from "node:fs";
 import { defaults, migrateSettings, runnerLimit } from "./policy.mjs";
 import { settingsStore, rotatePrivateBackups } from "./control.mjs";
+import { performanceStore } from "./telemetry.mjs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -30,7 +32,7 @@ const agents = join(homedir(), "Library/LaunchAgents");
 const label = "org.ollama-residency.manager" + (test ? "." + test : "");
 const domain = "gui/" + process.getuid();
 const statePath = join(root, "installation.json");
-const serviceVersion = 6;
+const serviceVersion = 7;
 const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
@@ -51,6 +53,28 @@ function choice(mode, ids) {
       ids.some(id => typeof id !== "string" || !/^[a-zA-Z0-9.-]{1,240}$/.test(id)))
     throw Error("Invalid startup settings");
   return { mode, apps: [...new Set(ids)] };
+}
+function configEnvelope(settings, apps) {
+  return { schema: 1, settings, associatedApps: choice("demand", apps).apps };
+}
+function validateEnvelope(input) {
+  if (Buffer.byteLength(input) > 65536) throw Error("Configuration file exceeds 64 KiB");
+  const value = JSON.parse(input);
+  if (!value || value.schema !== 1 || Object.keys(value).some(key =>
+    !["schema", "settings", "associatedApps"].includes(key)))
+    throw Error("Unsupported configuration file");
+  return configEnvelope(migrateSettings(value.settings), value.associatedApps);
+}
+function readConfigInput() {
+  const input = Buffer.alloc(65537);
+  let length = 0;
+  while (length < input.length) {
+    const count = readSync(0, input, length, input.length - length, null);
+    if (!count) break;
+    length += count;
+  }
+  if (length > 65536) throw Error("Configuration file exceeds 64 KiB");
+  return input.toString("utf8", 0, length);
 }
 const run = (bin, args, options = {}) =>
   execFileSync(bin, args, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], ...options }).trim();
@@ -82,6 +106,15 @@ const atomic = (path, obj) => {
   writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600, flag: "wx" });
   renameSync(tmp, path);
 };
+function rollbackFile(path, bytes) {
+  if (bytes === undefined) {
+    if (existsSync(path)) unlinkSync(path);
+    return;
+  }
+  const tmp = path + "." + randomUUID();
+  writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx" });
+  renameSync(tmp, path);
+}
 function port(arg, def) {
   const p = Number(arg ?? def);
   if (!Number.isInteger(p) || p < 1024 || p > 65535) throw Error("Invalid non-privileged port");
@@ -251,7 +284,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   mkdirSync(backup, { recursive: true, mode: 0o700 });
   const runtime = join(backup, "runtime");
   mkdirSync(runtime, { mode: 0o700 });
-  for (const f of ["scheduler.mjs", "policy.mjs", "queue.mjs", "control.mjs", "profiles.mjs", "layouts.mjs"])
+  for (const f of ["scheduler.mjs", "policy.mjs", "queue.mjs", "control.mjs", "profiles.mjs", "layouts.mjs", "adaptive.mjs", "telemetry.mjs"])
     copyFileSync(join(src, f), join(runtime, f), constants.COPYFILE_EXCL);
   if (existsSync(join(src, "memory-monitor.node")))
     copyFileSync(join(src, "memory-monitor.node"), join(runtime, "memory-monitor.node"), constants.COPYFILE_EXCL);
@@ -390,7 +423,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
   ]);
   if (startup.mode === "demand")
-    entries.push([label + ".workspace", [observer, root, String(p)], {}, {}]);
+    entries.push([label + ".workspace", [observer, root, String(p), "2"], {}, {}]);
   const retained = new Set();
   const jobs = entries.map(([id, args, env, opts]) => {
     const xml = formatJob(id, args, env, opts);
@@ -572,6 +605,12 @@ async function main() {
   const state = () => JSON.parse(readFileSync(statePath, "utf8"));
   const prefPath = join(root, "startup.json");
   const pref = () => existsSync(prefPath) ? JSON.parse(readFileSync(prefPath, "utf8")) : choice("manual", []);
+  const configPath = join(root, "settings.json");
+  const restorePath = join(root, "config-before-import.json");
+  const configSnapshot = () => configEnvelope(
+    existsSync(configPath) ? migrateSettings(JSON.parse(readFileSync(configPath, "utf8"))) : defaults(),
+    existsSync(statePath) ? state().startup?.apps ?? [] : pref().apps,
+  );
   if (action === "status") {
     console.log(
       JSON.stringify({ installed: existsSync(statePath), running: jobRunning(label + ".gateway"), startup: existsSync(statePath) ? (state().startup ?? choice("login", [])) : pref(), root }),
@@ -581,6 +620,21 @@ async function main() {
   if (action === "diagnose") {
     const current = existsSync(statePath) ? state() : null;
     console.log(JSON.stringify(await diagnose(current, current?.startup ?? pref())));
+    return;
+  }
+  if (action === "config-export") {
+    console.log(JSON.stringify(configSnapshot()));
+    return;
+  }
+  if (action === "config-validate") {
+    console.log(JSON.stringify(validateEnvelope(readConfigInput())));
+    return;
+  }
+  if (action === "performance") {
+    const hours = Number(p);
+    const model = b ?? "";
+    if (![1, 24, 168].includes(hours) || model.length > 256) throw Error("Invalid performance filter");
+    console.log(JSON.stringify(performanceStore(join(root, "performance.json")).query(model, hours * 3_600_000)));
     return;
   }
   mkdirSync(root, { mode: 0o700, recursive: true });
@@ -598,7 +652,28 @@ async function main() {
   }
   writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
   try {
-    if (action === "install") {
+    if (action === "config-import" || action === "config-restore") {
+      const incoming = validateEnvelope(action === "config-restore" ? readFileSync(restorePath, "utf8") : readConfigInput());
+      const previous = configSnapshot();
+      const active = existsSync(statePath) ? state() : null;
+      const next = choice(active?.startup?.mode ?? pref().mode, incoming.associatedApps);
+      const originals = [restorePath, prefPath, statePath].map(path => [path, existsSync(path) ? readFileSync(path) : undefined]);
+      atomic(restorePath, previous);
+      try {
+        atomic(prefPath, next);
+        if (active) atomic(statePath, { ...active, startup: next });
+        if (jobRunning(label + ".gateway")) {
+          run("/usr/bin/curl", ["-fsS", "--max-time", "420", "--unix-socket", join(root, "control.sock"),
+            "-H", "Content-Type: application/json", "--data-binary", "@-", "http://localhost/settings"], {
+            input: JSON.stringify(incoming.settings)
+          });
+        } else settingsStore(root).save(incoming.settings);
+      } catch (error) {
+        for (const [path, bytes] of originals) rollbackFile(path, bytes);
+        throw error;
+      }
+      console.log(JSON.stringify({ applied: true }));
+    } else if (action === "install") {
       const startup = choice(mode, JSON.parse(jsonApps));
       const result = await install(port(p, 11434), port(b, 11435), startup);
       atomic(prefPath, startup);

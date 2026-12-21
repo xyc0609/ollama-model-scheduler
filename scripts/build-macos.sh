@@ -29,12 +29,13 @@ node_headers="${NODE_HEADERS:-$(dirname "$(dirname "$node_path")")/include/node}
 if [[ -f "$node_headers/node_api.h" ]]; then
   monitor="$app/Contents/Resources/memory-monitor.node"
   xcrun clang -Os -Wall -Wextra -Werror -bundle -undefined dynamic_lookup \
-    -target arm64-apple-macos14.0 -isysroot "$sdk" -I "$node_headers" macos/memory-monitor.c -o "$monitor"
+    -target arm64-apple-macos14.0 -isysroot "$sdk" -I "$node_headers" macos/memory-monitor.c macos/power.m \
+    -framework Foundation -framework IOKit -o "$monitor"
   codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$monitor"
 else
   echo "Node-API headers unavailable. The gateway will use adaptive memory sampling."
 fi
-cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs profiles.mjs layouts.mjs LICENSE "$app/Contents/Resources/"
+cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs profiles.mjs layouts.mjs adaptive.mjs telemetry.mjs LICENSE "$app/Contents/Resources/"
 cp macos/AppIcon.icns "$app/Contents/Resources/"
 cp macos/Info.plist "$app/Contents/Info.plist"
 xattr -cr "$app"

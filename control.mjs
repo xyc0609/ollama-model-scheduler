@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   readFileSync,
   appendFileSync,
@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { connect } from "node:net";
-import { defaults, validate, migrateSettings, PolicyError } from "./policy.mjs";
+import { defaults, validate, migrateSettings, validBundleID, PolicyError } from "./policy.mjs";
 
 export function settingsStore(dir, autocomplete = defaults().autocomplete) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -178,6 +178,46 @@ export function allocationGuard(dir) {
     clear() {
       try { unlinkSync(path); }
       catch (error) { if (error.code !== "ENOENT") throw error; }
+    },
+  };
+}
+
+export function callerRegistry(dir) {
+  const file = join(dir, "local-callers.json");
+  const tokens = new Map();
+  const digest = token => createHash("sha256").update(token).digest("hex");
+  try {
+    if (statSync(file).size <= 64 * 1024) {
+      const entries = JSON.parse(readFileSync(file, "utf8"));
+      for (const [app, hash] of Object.entries(entries))
+        if (validBundleID(app) && /^[a-f0-9]{64}$/u.test(hash)) tokens.set(app, hash);
+    }
+  } catch { /* Start without registered callers. */ }
+  function save(updated) {
+    const tmp = file + "." + randomUUID() + ".tmp";
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(updated)), { mode: 0o600, flag: "wx" });
+    renameSync(tmp, file);
+    tokens.clear();
+    for (const [app, hash] of updated) tokens.set(app, hash);
+  }
+  return {
+    identify(token) {
+      if (typeof token !== "string" || !/^ors_[\w-]{32}$/u.test(token)) return undefined;
+      const hash = digest(token);
+      return [...tokens].find(([, value]) => value === hash)?.[0];
+    },
+    create(app) {
+      if (!validBundleID(app) || (!tokens.has(app) && tokens.size >= 100))
+        throw new PolicyError(400, "Invalid application identifier");
+      const token = "ors_" + randomBytes(24).toString("base64url");
+      save(new Map(tokens).set(app, digest(token)));
+      return token;
+    },
+    remove(app) {
+      if (!validBundleID(app)) throw new PolicyError(400, "Invalid application identifier");
+      const updated = new Map(tokens);
+      updated.delete(app);
+      save(updated);
     },
   };
 }

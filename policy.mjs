@@ -19,14 +19,19 @@ export function key(name) {
   return id.split("/").at(-1).includes(":") ? id : id + ":latest";
 }
 
-export const residencySeconds = { eco: 180, balanced: 900, performance: -1 };
+export const residencySeconds = { eco: 180, balanced: 900, performance: -1, adaptive: 900 };
 export const defaultLoadTimeoutSeconds = 300;
 const idleRules = { immediate: 0, "idle-3": 180, "idle-5": 300, "idle-15": 900, "idle-30": 1800 };
+export const taskKinds = ["llm", "autocomplete", "embedding", "reranker", "auxiliary", "embedding-batch"];
+export function validBundleID(value) {
+  return typeof value === "string" && /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+$/u.test(value) && value.length <= 240;
+}
 
-export function idleSeconds(model, config) {
+export function idleSeconds(model, config, adaptiveSeconds) {
   if (model?.protected || model?.residency === "always") return -1;
   if (model?.residency === "custom") return config.models[key(model.name)].idleSeconds;
-  return idleRules[model?.residency] ?? residencySeconds[config.workMode];
+  return idleRules[model?.residency] ??
+    (config.workMode === "adaptive" && adaptiveSeconds !== undefined ? adaptiveSeconds : residencySeconds[config.workMode]);
 }
 
 export function migrateSettings(value) {
@@ -56,7 +61,7 @@ function record(value) {
   return value && typeof value === "object" && !Array.isArray(value);
 }
 export function validate(config) {
-  const optional = ["serial", "loadTimeoutSeconds", "inferenceTimeoutSeconds"];
+  const optional = ["serial", "loadTimeoutSeconds", "inferenceTimeoutSeconds", "preload", "taskPriorities", "appPriorities"];
   if (!record(config) || Object.keys(config).some((k) => !optional.includes(k) && !Object.hasOwn(defaults(), k)))
     throw new PolicyError(400, "Unknown setting");
   // Keep the legacy field round-trippable for rollback. Admission is memory based.
@@ -70,6 +75,16 @@ export function validate(config) {
   if (config.inferenceTimeoutSeconds !== undefined) bounded(config.inferenceTimeoutSeconds, 0, 86400, "inferenceTimeoutSeconds");
   if (config.serial !== undefined && typeof config.serial !== "boolean")
     throw new PolicyError(400, "Invalid parallel execution setting");
+  if (config.preload !== undefined && typeof config.preload !== "boolean")
+    throw new PolicyError(400, "Invalid preloading setting");
+  for (const [field, allowed] of [["taskPriorities", id => taskKinds.includes(id)], ["appPriorities", validBundleID]]) {
+    if (config[field] === undefined) continue;
+    if (!record(config[field]) || Object.keys(config[field]).length > 100) throw new PolicyError(400, "Invalid priorities");
+    for (const [id, priority] of Object.entries(config[field])) {
+      if (!allowed(id)) throw new PolicyError(400, "Invalid priority assignment");
+      bounded(priority, 0, 9, "task priority");
+    }
+  }
   if (
     typeof config.autocomplete !== "string" ||
     config.autocomplete.length > 256
@@ -120,6 +135,9 @@ if (process.platform === "darwin") {
 }
 export function watchMemory(callback) {
   return nativeMemory?.watch(callback);
+}
+export function platformPower() {
+  return nativeMemory?.power?.();
 }
 
 // Available is conservative admission headroom, distinct from the Home gauge.
@@ -273,6 +291,20 @@ export function estimateMemory(model, options = {}) {
   // A reload may overlap the old allocation. Do not credit that allocation
   // until the scheduler explicitly removes it and remeasures headroom.
   return predictedMemory(model, options).peak;
+}
+
+export function safeContextLength(model, available, options = {}) {
+  if (!Number.isFinite(available) || available <= 0) return 0;
+  let low = 0, high = Math.min(model.contextLength || options.defaultContext || 262144, 1_048_576);
+  while (low < high) {
+    const context = Math.floor((low + high + 1) / 2);
+    let fits = false;
+    try { fits = predictedMemory(model, { ...options, context }).peak <= available; }
+    catch { /* Missing metadata cannot authorize a larger context. */ }
+    if (fits) low = context;
+    else high = context - 1;
+  }
+  return low;
 }
 
 export function admit(model, host, config, options = {}) {

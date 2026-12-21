@@ -42,6 +42,19 @@ struct Dashboard: View {
               .foregroundStyle(.secondary)
           }
           taskSummary(status)
+          if status.resources != nil {
+            HStack(alignment: .firstTextBaseline) {
+              ResourceMenu(en: en)
+              if let resources = status.resources {
+                if let pending = resources.pending {
+                  Text(en ? "Waiting for tasks before release" : "等待任务结束后释放").foregroundStyle(.secondary)
+                    .help(localized(pending, en))
+                } else if resources.paused {
+                  Text(en ? "New tasks paused" : "已暂停接收新任务").foregroundStyle(.secondary)
+                } else if let issue = resources.issue { Text(localized(issue, en)).foregroundStyle(.secondary) }
+              }
+            }.font(.callout)
+          }
           if ["critical", "warning", "unknown"].contains(status.memory.pressure) || status.memory.recovering == true {
             let message = status.memory.recovering == true
               ? (en ? "Waiting for memory pressure to stabilize." : "正在等待内存压力稳定。")
@@ -320,6 +333,20 @@ struct Models: View {
         LabeledContent(en ? "Estimated runtime memory" : "预计运行内存",
           value: model.forecast.map { gigabytes($0.runtime, locale: locale) } ?? (en ? "Unknown" : "未知"))
         LabeledContent(en ? "Running context" : "运行上下文", value: resident?.context_length.map(String.init) ?? "—")
+        if let recommendation = model.recommendation {
+          LabeledContent(en ? "Suggested safe context" : "建议安全上下文",
+            value: recommendation.context == 0 ? (en ? "Unavailable at current pressure" : "当前内存状态不适合加载") :
+              recommendation.context.formatted(.number.locale(locale)) + " tokens")
+          if recommendation.warning {
+            Text(en ? "The current estimate exceeds safe headroom." : "当前内存余量不足以覆盖预计加载需求。")
+              .foregroundStyle(.secondary)
+            let names = recommendation.releasable.map(app.title(for:)).joined(separator: ", ")
+            if !names.isEmpty {
+              Text(en ? "Idle models that can be released · \(names)" : "可释放的空闲模型 · \(names)")
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
         LabeledContent(en ? "Residency" : "驻留策略",
           value: model.pinned ? (en ? "Dedicated completion" : "常驻补全") : localized(model.residency ?? "global", en))
         LabeledContent(en ? "Last load" : "最近加载耗时", value: model.profile?.loadMs.map { formatDuration($0, locale) } ?? "—")
@@ -453,6 +480,8 @@ struct Preferences: View {
   }
   private func modeDescription(_ mode: String) -> String {
     switch mode {
+    case "adaptive": en ? "Adjust residency using memory, power, temperature and recent model use." :
+      "根据内存、供电、热状态和近期模型使用情况调整驻留时间。"
     case "eco": en ? "Release idle main and auxiliary models after 3 minutes." : "主模型和普通辅助模型空闲 3 分钟后自动释放内存。"
     case "performance": en ? "Keep the main and auxiliary models resident while memory allows." : "内存充足时持续保留主模型和辅助模型。"
     default: en ? "Release idle main and auxiliary models after 15 minutes." : "主模型和普通辅助模型空闲 15 分钟后自动释放内存。"
@@ -489,7 +518,7 @@ struct Preferences: View {
     Form {
       Section(en ? "AI work mode" : "AI 工作模式") {
         HStack(spacing: 3) {
-          ForEach(["eco", "balanced", "performance"], id: \.self) { mode in
+          ForEach(app.legacyService ? ["eco", "balanced", "performance"] : ["eco", "balanced", "performance", "adaptive"], id: \.self) { mode in
             Button {
               guard workMode != mode else { return }
               var settings = app.config
@@ -513,6 +542,14 @@ struct Preferences: View {
           .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: workMode)
         changingDescription(modeDescription(workMode))
+        if workMode == "adaptive", let state = app.status?.adaptive {
+          LabeledContent(en ? "Current adaptive policy" : "当前智能策略", value: localized(state.state, en))
+          if let power = state.power, power.source != "unknown" {
+            Text([localized(power.source, en), power.percent.map { "\($0)%" },
+                  (en ? "Thermal · " : "热状态 · ") + localized(power.thermal, en)]
+              .compactMap { $0 }.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary)
+          }
+        }
         Text(en ? "Code completion has priority and is restored after severe pressure clears." : "指定的补全模型优先常驻，严重内存压力缓解后会自动恢复。")
           .font(.callout).foregroundStyle(.secondary)
       }
@@ -567,6 +604,14 @@ struct Preferences: View {
           TextField(en ? "Inference timeout (0 = unlimited)" : "推理超时（0 为不限，单位秒）",
             value: Binding(get: { config.inferenceTimeoutSeconds ?? 0 },
               set: { config.inferenceTimeoutSeconds = min(86400, max(0, $0)) }), format: .number)
+          if workMode == "adaptive" {
+            Toggle(en ? "Preload from associated app history" : "按关联应用历史智能预加载",
+              isOn: Binding(get: { config.preload == true }, set: { config.preload = $0 ? true : nil }))
+            Text(en ? "Preload uses registered caller history while the Mac is on external power and memory is available." :
+              "外接电源且内存充足时，参考已登记调用方的历史记录预加载。")
+              .font(.callout).foregroundStyle(.secondary)
+          }
+          PriorityControls(config: $config, en: en)
           Toggle(en ? "Run tasks serially" : "串行处理任务",
             isOn: Binding(get: { config.serial == true }, set: { config.serial = $0 ? true : nil }))
           Text(config.serial == true ?
@@ -587,11 +632,15 @@ struct Preferences: View {
           s.serial = config.serial
           s.loadTimeoutSeconds = config.loadTimeoutSeconds
           s.inferenceTimeoutSeconds = config.inferenceTimeoutSeconds
+          s.preload = config.preload
+          s.taskPriorities = config.taskPriorities
+          s.appPriorities = config.appPriorities
           app.save(s)
         }
         Text(app.status == nil ? (en ? "Service stopped" : "服务未运行") : (en ? "Service connected" : "服务已连接"))
         if !app.error.isEmpty { Text(decimalCapacityInMessage(app.error)).font(.caption.monospaced()).textSelection(.enabled) }
         DiagnosisControls(en: en)
+        if !app.legacyService { ConfigurationControls(en: en) }
         Button(en ? "Show service logs" : "查看服务日志") { NSWorkspace.shared.open(Tool.root) }
         if app.installed { Button(en ? "Disable and restore original Ollama…" : "停用并恢复原 Ollama 服务…") { confirm = "restore" } }
       }
@@ -705,6 +754,7 @@ struct Events: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
+      if !app.legacyService { PerformanceControls(en: en) }
       HStack(spacing: 10) {
         searchField(en ? "Search model names" : "搜索模型名称", text: $search)
         Picker(en ? "Type" : "类型", selection: $filter) {
@@ -740,7 +790,7 @@ struct Events: View {
         }.padding(.trailing, 8)
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .alert(en ? "Clear recorded events?" : "清除已有运行记录？", isPresented: $clear) {
+    .alert(en ? "Clear activity and performance history?" : "清除运行记录和性能统计？", isPresented: $clear) {
       Button(en ? "Cancel" : "取消", role: .cancel) {}
       Button(en ? "Clear" : "清除", role: .destructive) {
         app.act { _ = try await Tool.request("/clear", body: Data("{}".utf8)) }

@@ -39,6 +39,8 @@ struct Settings: Codable {
   var models = [String: Rule]()
   var serial: Bool?
   var loadTimeoutSeconds, inferenceTimeoutSeconds: Int?
+  var preload: Bool?
+  var taskPriorities, appPriorities: [String: Int]?
 }
 struct Activity: Codable, Identifiable {
   var at, event: String
@@ -62,9 +64,26 @@ struct Forecast: Decodable {
   var runtime, peak: Double
   var context: Int
 }
+struct ContextRecommendation: Decodable {
+  var context: Int
+  var warning: Bool
+  var releasable: [String]
+}
 struct ModelProfile: Decodable {
   var loadMs, context, failures: Int?
   var lastUsed, hostDelta, errorBytes: Double?
+}
+struct ResourceState: Decodable {
+  var paused: Bool
+  var pending, issue: String?
+}
+struct PowerReading: Decodable {
+  var source, thermal: String
+  var percent: Int?
+}
+struct AdaptiveState: Decodable {
+  var state: String
+  var power: PowerReading?
 }
 struct Status: Decodable {
   var memory: Host
@@ -77,6 +96,8 @@ struct Status: Decodable {
   var phases: [String:String]?
   var startupProblem: String?
   var execution: ExecutionStatus?
+  var resources: ResourceState?
+  var adaptive: AdaptiveState?
 }
 struct Model: Decodable, Identifiable {
   var name, group: String
@@ -91,6 +112,7 @@ struct Model: Decodable, Identifiable {
   var bytes: Double
   var residency: String?
   var forecast: Forecast?
+  var recommendation: ContextRecommendation?
   var profile: ModelProfile?
   var id: String { name }
   var supportsDedicatedCompletion: Bool {
@@ -107,7 +129,7 @@ enum Tool {
     return fm.homeDirectoryForCurrentUser.appendingPathComponent(
       "Library/Application Support/Ollama Residency Manager" + profile)
   }
-  static func run(_ exe: String, _ args: [String]) async throws -> Data {
+  static func run(_ exe: String, _ args: [String], input: Data? = nil) async throws -> Data {
     try await Task.detached {
       let task = Process()
       let pipe = Pipe()
@@ -115,7 +137,13 @@ enum Tool {
       task.arguments = args
       task.standardOutput = pipe
       task.standardError = pipe
+      let standardInput = input.map { _ in Pipe() }
+      if let standardInput { task.standardInput = standardInput }
       try task.run()
+      if let input, let standardInput {
+        try standardInput.fileHandleForWriting.write(contentsOf: input)
+        try standardInput.fileHandleForWriting.close()
+      }
       let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
       task.waitUntilExit()
       guard task.terminationStatus == 0 else {
@@ -140,7 +168,7 @@ enum Tool {
     }
     return try await run("/usr/bin/curl", args)
   }
-  @discardableResult static func service(_ args: [String]) async throws -> Data {
+  @discardableResult static func service(_ args: [String], input: Data? = nil) async throws -> Data {
     let paths =
       ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
       + (env["PATH"] ?? "").components(separatedBy: ":").filter { $0.hasPrefix("/") }.map {
@@ -156,13 +184,22 @@ enum Tool {
             "Node.js 22+ / Ollama.app required · 需要 Node.js 22+ 与 Ollama.app"
         ])
     }
-    return try await run(node, [script.path] + args)
+    return try await run(node, [script.path] + args, input: input)
   }
 }
 func localized(_ code: String, _ en: Bool) -> String {
   let names = [
     "normal": ["正常", "Normal"], "warning": ["警告", "Warning"], "critical": ["严重", "Critical"],
     "eco": ["节能模式", "Eco"], "balanced": ["平衡模式", "Balanced"], "performance": ["性能模式", "Performance"],
+    "adaptive": ["智能模式", "Adaptive"], "retaining": ["延长驻留", "Extended residency"],
+    "resource-release-failed": ["释放操作未完成，请查看诊断", "Release needs attention. Check service diagnostics."],
+    "release-support": ["释放非必要模型", "Release nonessential models"],
+    "completion-only": ["仅保留常驻补全模型", "Keep dedicated completion only"],
+    "preload-skipped": ["已跳过预加载", "Preload skipped"],
+    "inference-failed": ["Ollama 返回推理错误", "Ollama returned an inference error"],
+    "embedding-batch": ["批量向量化", "Batch embeddings"],
+    "ac": ["外接电源", "External power"], "battery": ["电池供电", "Battery"],
+    "nominal": ["正常", "Nominal"], "fair": ["轻度升温", "Fair"], "serious": ["较高", "Serious"],
     "login": ["登录电脑时自动启动", "Start at login"], "demand": ["使用 AI 软件时自动启动", "Start on demand"],
     "manual": ["由我手动启动", "Start manually"], "llm": ["通用 AI 助手", "AI assistant"],
     "embedding": ["向量检索", "Embedding"], "autocomplete": ["代码补全", "Code completion"],
@@ -279,7 +316,7 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
     let installation = saved("installation.json", Installation.self)
-    legacyService = installed && (installation?.version ?? 0) < 6
+    legacyService = installed && (installation?.version ?? 0) < 7
     displayMemory = DisplayMemory.read()
     startup = installation?.startup
       ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())
@@ -443,7 +480,12 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     workingModel = true
     act {
       _ = try await Tool.request(
-        "/model", body: JSONEncoder().encode(["model": model.name, "action": action]))
+        "/model", body: JSONEncoder().encode(["model": model.name, "action": action]), timeout: 0)
+    }
+  }
+  func manageResources(_ action: String) {
+    act {
+      _ = try await Tool.request("/resources", body: JSONEncoder().encode(["action": action]), timeout: 5)
     }
   }
 }
@@ -589,12 +631,13 @@ struct Console: View {
           }
         }
         Divider()
+        if app.status?.resources != nil { ResourceMenu(en: en) }
         Button(en ? "Open manager" : "打开管理器") {
           NSApp.activate(ignoringOtherApps: true)
           openWindow(id: "manager")
         }
         Button(en ? "Quit manager" : "退出管理器") { NSApp.terminate(nil) }
-      }.padding().task { await app.refresh() }
+      }.padding().environmentObject(app).task { await app.refresh() }
     }.menuBarExtraStyle(.window)
   }
 }

@@ -1,5 +1,35 @@
 # Apple Silicon validation
 
+## 2.3.0 verification
+
+Testing used the same Apple Silicon Mac with 128 GiB of unified memory, Ollama 0.40.22 and Node 26.13.1. The Apple Silicon DMG passed checksum and local signature verification. The app uses an ad-hoc signature.
+
+- All 35 Node tests passed. Coverage includes concurrent warm inference, single-main switching, independent load timeouts, stream cancellation, priority aging, serial fallback, bounded backups, Adaptive debounce, caller registration, safe context recommendations and preloading without replacing an existing main model.
+- An isolated launchd upgrade from the stabilized 2.2.0 build preserved the backend PID, resident BGE runner and exact settings bytes. A candidate that failed its diagnostic health check rolled back and continued returning 1024-dimensional embeddings. Killing the isolated Gateway and Ollama backend separately established recovery with new PIDs. On-demand idle stop took 60.42 seconds. Manual start and stop passed.
+- The isolated 2.3.0 service imported and restored user settings and associated apps, rejected an invalid schema, exported settings without caller keys and honored pause, release and resume. It recorded real BGE request statistics and reported external power, nominal thermal state and 87% battery via local macOS APIs.
+- The in-place installation of 2.3.0 build 13 retained the existing settings, on-demand startup mode, ports, backend PID and completion runner. The installed app passed strict signature verification and opened to the live dashboard. The Home resource menu, Adaptive Mode settings and Activity performance panel were visible. An installed Gateway request generated three completion tokens, and `/api/ps` reported the existing `qwen2.5-coder:7b-base` runner at 6.61 GB.
+- Real runners were tested with measured macOS headroom and injected warning and critical pressure states. Warning released idle BGE while the Qwen4 stream completed. Critical pressure released the now-idle Qwen4, then the dedicated completion runner. Completion was warmed again after recovery. The test used injected signals and avoided intentional RAM exhaustion.
+- Qwen3-Coder-Next 80B Q4_K_M completed inference with the requested and reported context of 262,144 tokens. Ollama reported 59.53 GB of runner memory. The predicted runtime was 62.40 GB, about 2.87 GB above the measurement, and the predicted load peak was 66.15 GB. The latter is an estimate. The request generated two tokens and did not fill the entire context with a prompt.
+
+### Native, 2.2.0 and 2.3.0 performance
+
+The sequential runs used one isolated native backend and the same Qwen4, Qwen2.5 Coder and BGE weights. Qwen4 used a 2,048-token context and completion used 4,096 tokens. Cold switch used Muse Glimmer with the previous main released first. The three warm series are 12 requests each, shown in milliseconds as mean / P50 / P95. The cold switch is one first-token sample per path and is sensitive to file cache and run order. Idle resource figures use four OS process samples.
+
+| Client path | Main first token | Completion first token | Embedding total | Switch first token | Gateway RSS / CPU |
+|---|---:|---:|---:|---:|---:|
+| Native Ollama | 34.20 / 31.81 / 57.28 | 12.76 / 12.51 / 15.63 | 8.15 / 8.16 / 9.34 | 7.92 s | — |
+| Stabilized 2.2.0 | 48.97 / 46.81 / 77.45 | 19.74 / 14.25 / 79.45 | 9.44 / 9.15 / 11.80 | 3.21 s | 93.3 MiB / 0.30% |
+| 2.3.0 candidate | 48.52 / 47.08 / 73.87 | 19.26 / 14.20 / 73.54 | 9.55 / 9.42 / 11.51 | 3.18 s | 95.0 MiB / 0.23% |
+
+In each of three batches per path, BGE and completion returned before the 384-token main response finished. Median embedding latency during generation was 22.37 ms, 23.08 ms and 23.37 ms respectively. Average batch throughput was 0.585, 0.651 and 0.677 completed tasks per second. The 2.3.0 rows measure the candidate before the final wake marker and import edge-case fixes. The final package was used for the upgrade and recovery tests.
+
+Physical sleep/wake, reboot, long-duration battery impact and a full 262,144-token prompt remain unmeasured. The preload guard has an automated test with simulated app and power signals. Fresh desktop-client interactions and a separate clean-Mac installation have yet to be tested with 2.3.0.
+
+## 2.2.0 verification
+
+- The stabilization build passed 29 Node tests. Independent load and inference deadlines, fair warm dispatch and rotation were covered.
+- The packaged service on isolated ports passed upgrade, injected failed-health rollback, Gateway and backend process recovery, manual start/stop and on-demand idle stop. The running backend and BGE resident survived upgrade.
+
 ## 2.1.3 verification
 
 - The Apple Silicon app and DMG built successfully. The installed app opened with the existing settings and running service processes.

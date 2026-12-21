@@ -3,9 +3,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { settingsStore, activityLog, allocationGuard } from "../control.mjs";
-import { defaults, classify, admit, GiB, validate, predictedMemory, idleSeconds } from "../policy.mjs";
+import { settingsStore, activityLog, allocationGuard, callerRegistry } from "../control.mjs";
+import { defaults, classify, admit, GiB, validate, predictedMemory, idleSeconds, safeContextLength } from "../policy.mjs";
 import { modelQueue } from "../queue.mjs";
+import { adaptivePolicy, schedulingPriority } from "../adaptive.mjs";
+import { responseMetrics, performanceStore } from "../telemetry.mjs";
+import { finished } from "node:stream/promises";
+import { performance } from "node:perf_hooks";
 
 test("missing attention head count cannot bypass the reserve", () => {
   const data = classify(
@@ -148,4 +152,69 @@ test("settings rotation keeps the original and the ten most recent backups", t =
   assert.equal(allocationGuard(dir).read(), undefined);
   writeFileSync(join(dir, "pending-allocation.json"), "{");
   assert.deepEqual(allocationGuard(dir).read(), {corrupt: true});
+});
+
+test("Adaptive responds to pressure immediately and debounces power changes", () => {
+  let now = 1_000_000;
+  const policy = adaptivePolicy(() => now);
+  const host = {pressure:"normal", available:64 * GiB, total:128 * GiB};
+  const pluggedIn = {source:"ac", thermal:"nominal", percent:80};
+  assert.equal(policy.update(host, pluggedIn, 8 * GiB, true, false), "balanced");
+  now += 30_000;
+  assert.equal(policy.update(host, pluggedIn, 8 * GiB, true, false), "retaining");
+  assert.equal(policy.seconds({lastTaskAt: now, loadMs: 1800}), 1800);
+  now += 1000;
+  const battery = {source:"battery", thermal:"fair", percent:20};
+  assert.equal(policy.update(host, battery, 8 * GiB, true, false), "retaining");
+  assert.equal(policy.update({...host, pressure: "critical"}, battery, 8 * GiB, true, true), "eco");
+  assert.equal(policy.update(host, pluggedIn, 8 * GiB, true, false), "eco");
+  now += 60_000;
+  assert.equal(policy.update(host, pluggedIn, 8 * GiB, true, false), "retaining");
+  assert.equal(idleSeconds({residency:"idle-5"}, {workMode:"adaptive"}, 1800), 300);
+});
+
+test("registered callers change queue priority without storing the key or guessing identity", t => {
+  const dir = mkdtempSync(join(tmpdir(), "ors-caller-"));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const callers = callerRegistry(dir);
+  const app = "org.example.voice";
+  const token = callers.create(app);
+  assert.equal(callers.identify(token), app);
+  assert.ok(!readFileSync(join(dir, "local-callers.json"), "utf8").includes(token));
+  const config = {...defaults(), appPriorities: {[app]: 9}, taskPriorities: {"embedding-batch": 1}};
+  assert.equal(schedulingPriority(config,{role:"embedding",name:"vectors"},"embedding",12,callers.identify(app)), 1);
+  assert.equal(schedulingPriority(config,{role:"llm",name:"voice"},"generation",0,callers.identify(token)), 9);
+  const updated = callers.create(app);
+  assert.notEqual(token, updated);
+  assert.equal(callers.identify(token), undefined);
+  callers.remove(app);
+  assert.equal(callers.identify(updated), undefined);
+});
+
+test("performance measures wire output and keeps the original response bytes", async () => {
+  const wire = responseMetrics(performance.now());
+  const parser = wire.stream("application/x-ndjson");
+  const original = '{"response":"private-text","done":false}\n{"done":true,"eval_count":8,"eval_duration":1000000000,"load_duration":2000000,"total_duration":1002000000}\n';
+  let copied = "";
+  parser.on("data", chunk => { copied += chunk; });
+  parser.end(original);
+  await finished(parser);
+  assert.equal(copied, original);
+  assert.equal(wire.observation.tokensPerSecond, 8);
+  assert.equal(wire.observation.loadMs, 2);
+  assert.ok(wire.observation.firstTokenMs >= 0);
+  const store = performanceStore();
+  store.record("a:latest", "success", wire.observation);
+  store.record("b:latest", "failed");
+  assert.equal(store.query("", 1e6).failed, 1);
+  assert.equal(store.query("a:latest", 1e6).metrics.tokensPerSecond.mean, 8);
+  assert.ok(!JSON.stringify(store.query("", 1e6)).includes("private-text"));
+});
+
+test("context recommendation finds the highest safe context without changing requests", () => {
+  const model = {bytes: 30e9, contextLength: 262144, kvHeads:24, keyLength:256, valueLength:256, width:2048};
+  const max = safeContextLength(model, 37e9, {parallel: 2});
+  assert.ok(max > 4096 && max < 262144);
+  assert.ok(predictedMemory(model, {context:max, parallel:2}).peak <= 37e9);
+  assert.ok(predictedMemory(model, {context:max+1, parallel:2}).peak > 37e9);
 });

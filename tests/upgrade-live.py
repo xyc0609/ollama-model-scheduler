@@ -56,9 +56,9 @@ def main():
         found = re.search(r"^\s*pid = (\d+)$", result.stdout, re.M)
         return int(found[1]) if found else None
 
-    def cli(package, *args, ok=True):
+    def cli(package, *args, ok=True, input=None):
         result = subprocess.run(["node", str(package / "service.mjs"), *map(str, args)],
-                                env=env, capture_output=True, text=True, timeout=130)
+                                env=env, capture_output=True, text=True, timeout=130, input=input)
         if ok and result.returncode != 0:
             raise RuntimeError(result.stderr.strip())
         return result
@@ -66,6 +66,46 @@ def main():
     def embedding():
         response = live.api(front, "/api/embed", {"model": "bge-m3:latest", "input": "isolated recovery check"})
         return len(response["embeddings"][0])
+
+    def private(route, payload):
+        return json.loads(subprocess.check_output(["/usr/bin/curl", "-fsS", "--max-time", "20",
+            "--unix-socket", str(root / "control.sock"), "-H", "Content-Type: application/json",
+            "--data-binary", json.dumps(payload), "http://localhost/" + route], text=True))
+
+    def verify_controls():
+        exported = json.loads(cli(candidate, "config-export").stdout)
+        invalid = cli(candidate, "config-import", ok=False, input='{"schema":842}')
+        assert invalid.returncode != 0 and json.loads(cli(candidate, "config-export").stdout) == exported
+        imported = json.loads(json.dumps(exported))
+        imported["settings"]["workMode"] = "adaptive"
+        imported["settings"]["appPriorities"] = {"org.example.probe": 8}
+        imported["associatedApps"] = ["org.example.probe"]
+        cli(candidate, "config-validate", input=json.dumps(imported))
+        cli(candidate, "config-import", input=json.dumps(imported))
+        applied = json.loads(cli(candidate, "config-export").stdout)
+        assert applied["settings"]["workMode"] == "adaptive" and applied["associatedApps"] == imported["associatedApps"]
+        adaptive = live.control(root, "status")["adaptive"]
+        assert adaptive["state"]
+        token = private("caller", {"app": "org.example.probe"})["token"]
+        assert token.startswith("ors_") and token not in cli(candidate, "config-export").stdout
+        assert private("caller", {"app": "org.example.probe", "revoke": True})["revoked"]
+        assert embedding() == 1024
+        assert private("performance", {"model": "bge-m3:latest", "hours": 1})["successful"] >= 1
+        assert private("resources", {"action": "pause"})["paused"]
+        try:
+            embedding()
+        except live.urllib.error.HTTPError as error:
+            assert error.code == 503
+        else:
+            raise AssertionError("A paused scheduler accepted new inference")
+        private("resources", {"action": "completion-only"})
+        live.wait_until(lambda: not live.inventory(back), seconds=25)
+        assert not private("resources", {"action": "resume"})["paused"]
+        assert embedding() == 1024
+        cli(candidate, "config-restore")
+        assert json.loads(cli(candidate, "config-export").stdout) == exported
+        live.report(stage="adaptive-controls", config_roundtrip=True, invalid_rejected=True, caller_key_private=True,
+                    power=adaptive.get("power"), statistics=True, pause_release_resume=True)
 
     with tempfile.TemporaryDirectory(prefix="ors-upgrade-", dir="/private/tmp") as folder:
         stage = Path(folder)
@@ -107,6 +147,8 @@ def main():
             assert diagnostics["checks"]["gateway"] == diagnostics["checks"]["backend"] == "healthy"
             assert "Private fixture" not in json.dumps(diagnostics)
             live.report(stage="upgrade", backend_preserved=True, resident_preserved=True, redacted_diagnostics=True)
+            if json.loads(state_path.read_bytes())["version"] >= 7:
+                verify_controls()
 
             old_gateway = pid(gateway)
             subprocess.run(["/bin/launchctl", "kill", "SIGKILL", gateway], check=True)

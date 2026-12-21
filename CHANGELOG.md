@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.0
+
+- Add Adaptive mode with measured memory and power inputs, hysteresis and model-use history.
+- Add queue priorities for registered local callers and workload types, plus pause, resume and scoped release controls.
+- Add privacy-preserving performance history, safe context recommendations and opt-in preloading for learned associated-app usage.
+- Add validated configuration import, export and restoration. Keep the installed app link outside the build destination.
+
 ## 2.2.0 — Intelligent Scheduling
 
 - Dispatch verified warm runners across five task lanes. Serialize allocation changes and retain the one-main invariant.

@@ -52,6 +52,10 @@ export function modelProfiles(path) {
       return [...records.values()].reverse().find(row =>
         row.digest === model.digest && row.backend === backend && row.name === model.name);
     },
+    recent(backend) {
+      return [...records.values()].filter(row => row.backend === backend && row.lastClient && row.lastTaskAt)
+        .sort((a, b) => b.lastTaskAt - a.lastTaskAt);
+    },
     record(key, model, backend, observation) {
       if (!key) return;
       const before = records.get(key) ?? { samples: 0, failures: 0 };
@@ -61,6 +65,16 @@ export function modelProfiles(path) {
         quantization: model.quantization, weights: model.bytes,
         lastUsed: observation.at, context: observation.context ?? before.context,
       };
+      if (!observation.failed && observation.task) {
+        const elapsed = Math.max(0, observation.at - (before.lastTaskAt ?? observation.at));
+        row.useScore = Math.min(32, (before.useScore ?? 0) * Math.exp(-elapsed / 3_600_000) + 1);
+        row.lastTaskAt = observation.at;
+        if (observation.client) {
+          row.lastClient = observation.client;
+          row.lastClientAt = observation.at;
+        }
+      }
+      if (!observation.failed && observation.preload) row.lastPreloadAt = observation.at;
       if (observation.failed) {
         row.failures++;
         row.lastFailure = observation.at;

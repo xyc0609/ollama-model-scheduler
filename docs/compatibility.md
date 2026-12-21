@@ -1,5 +1,7 @@
 # API and client compatibility
 
+The 2.3.0 verification used native chat, native generation, native embeddings and OpenAI-compatible embeddings on Ollama 0.40.22. Three concurrent batches completed BGE and code completion before the main stream ended. The Qwen3-Coder-Next test retained the explicit 262,144-token context. Application priority applies only to a client that supplies a registered local caller key. The gateway preserves ordinary client authorization headers and uses model or task priority when no registration matches. [2.3.0 evidence](validation.md#230-verification)
+
 The table below records 0.x client qualification. See the [2.0.1 verification](validation.md#201-verification) for current checks.
 
 Test host: Apple M4 Max, 128 GiB, Ollama 0.40.21. Inference clients use the same IPv4 loopback base URL as native Ollama. The OpenAI base path is `/v1`. Passing through fields does not add backend capabilities. Clients using IPv6 localhost must also be able to reach IPv4 loopback.

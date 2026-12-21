@@ -4,11 +4,25 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <sys/sysctl.h>
+#include "power.h"
 
 static void number(napi_env env, napi_value object, const char *key, double value) {
     napi_value field;
     napi_create_double(env, value, &field);
     napi_set_named_property(env, object, key, field);
+}
+
+static napi_value power(napi_env env, napi_callback_info info) {
+    (void)info;
+    const struct ors_power_state power = ors_platform_power();
+    napi_value result, field;
+    napi_create_object(env, &result);
+    napi_create_string_utf8(env, power.source, NAPI_AUTO_LENGTH, &field);
+    napi_set_named_property(env, result, "source", field);
+    napi_create_string_utf8(env, power.thermal, NAPI_AUTO_LENGTH, &field);
+    napi_set_named_property(env, result, "thermal", field);
+    if (power.percent >= 0) number(env, result, "percent", power.percent);
+    return result;
 }
 
 static napi_value sample(napi_env env, napi_callback_info info) {
@@ -146,6 +160,7 @@ NAPI_MODULE_INIT() {
     napi_property_descriptor api[] = {
         { .utf8name = "sample", .method = sample },
         { .utf8name = "watch", .method = watch },
+        { .utf8name = "power", .method = power },
     };
     napi_define_properties(env, exports, sizeof(api) / sizeof(api[0]), api);
     return exports;

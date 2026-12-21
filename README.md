@@ -1,4 +1,4 @@
-# Ollama Residency Scheduler 2.2.0 — Intelligent Scheduling
+# Ollama Residency Scheduler 2.3.0
 
 [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@ A native Mac app for sharing local AI between your everyday tools. Choose how lo
 
 ## Model residency
 
-One main model can share memory with several lightweight models, such as BGE embeddings and a dedicated code completion model. The five task lanes accept main, completion, embedding, reranking and other auxiliary tasks. Compatible warm runners can execute concurrently on Ollama 0.40.22. An unqualified backend or the Advanced serial setting uses one task at a time. When switching main models, the scheduler lets active work finish and confirms Ollama unloaded the previous runner before starting the next one.
+One main model can share memory with several lightweight models, such as BGE embeddings and a dedicated code completion model. The gateway uses Ollama's reported inventory and live responses to verify concurrency for warm runners. It uses one task at a time when the backend lacks the required evidence or the user selects serial scheduling. Main-model switching confirms the previous runner has unloaded before the next one loads.
 
 The scheduler tracks macOS memory pressure, model weights, context, measured runner allocations and a system reserve. Pressure can release idle models while other tasks continue. General-purpose helpers go first, followed by embeddings and rerankers, then an idle main model. The dedicated completion model is released only as a last resort under critical pressure and is warmed again after memory stabilizes. Native reranking depends on the installed Ollama version.
 
@@ -24,8 +24,13 @@ The scheduler tracks macOS memory pressure, model weights, context, measured run
 | Eco | Release after 3 minutes |
 | Balanced | Release after 15 minutes |
 | Performance | Keep ready while memory permits. A main-model switch can release the previous main model. |
+| Adaptive | Adjust idle time using memory pressure and headroom, power, thermal state, recent use and load cost. |
 
 Open a model's editor to set its own idle timeout, prefer retention within its eviction tier, release it after a task or keep an eligible lightweight model resident. The system memory protections, main-model limit and startup method apply to every model. Model profiles are stored locally and distinguish measured runner memory from predicted runtime and load peak.
+
+Home and the menu bar offer scoped releases, pause and resume. Releases drain existing work and protect dedicated completion. Models show a conservative context recommendation based on current headroom. The gateway forwards the client's requested context and inference options.
+
+Activity includes filtered performance and system memory history. Turn on optional preloading in Adaptive mode to use recent, registered caller history when an associated app opens. Advanced settings include task and app priorities, separate queue and load deadlines, and an optional inference deadline. Inference has no deadline by default.
 
 Choose **Start at login** for a background service without a window, **Start manually** for explicit start and stop, or **Start on demand** and select associated apps. Any mode can be paired with any startup method. On demand, launchd owns the local socket and a small native observer watches the running application list. An API connection also wakes the service. After the last associated app exits and gateway work finishes, the service releases managed models and exits on an idle check (normally 60–90 seconds). The observer stays available. Separately owned Ollama services keep their own lifecycle.
 
@@ -37,6 +42,8 @@ The local arm64 build uses an ad-hoc signature. Apple Developer ID signing and n
 
 Settings includes a read-only service diagnosis with a redacted JSON export. **Check for updates** reads GitHub Releases from the app and opens the public download page. Optional stable-release reminders run when the manager is in the foreground. Scheduling works offline.
 
+Configuration files carry model rules, priorities, residency, work mode, advanced settings and associated apps. An import is validated and the previous configuration can be restored from Settings. App priorities use an optional local caller key that you enter in the client's API key field. Requests without a registered key use their model or task priority. Configuration exports omit those keys.
+
 ## Build and verify
 
 On an Apple Silicon Mac with Apple Command Line Tools and Node 22+, run the following in the project directory.
@@ -46,4 +53,4 @@ node --test scheduler.test.mjs tests/policy.test.mjs
 bash scripts/build-macos.sh
 ```
 
-The app and DMG appear in `dist/`. See the [2.2.0 verification](docs/validation.md#220-verification), [architecture](docs/architecture.md), [client coverage](docs/compatibility.md) and [changelog](CHANGELOG.md). MIT licensed.
+Fresh builds appear in `dist/`. If the app in `dist/` is a link to the installed copy, builds stage in `work/build/`. See the [2.3.0 verification](docs/validation.md#230-verification), [architecture](docs/architecture.md), [client coverage](docs/compatibility.md) and [changelog](CHANGELOG.md). MIT licensed.

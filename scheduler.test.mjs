@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { defaults } from "./policy.mjs";
 import { createScheduler } from "./scheduler.mjs";
@@ -326,6 +329,51 @@ test("per-model timers apply without locking a preferred main model", async t =>
   assert.deepEqual([...loaded], [small, first, auxiliary]);
   assert.equal((await post("/api/chat", {model: second})).status, 200);
   assert.deepEqual([...loaded], [small, auxiliary, second]);
+});
+
+test("resource release waits for active work and keeps the protected completion model", async t => {
+  const {post, loaded, events, releaseOld, maintain, control} = await setup(t);
+  await (await post("/api/embed", {model: embed, input: "fixture"})).text();
+  const stream = await post("/api/chat", {model: first, stream: true});
+  await control["POST /resources"]({action: "pause"});
+  assert.equal((await post("/api/embed", {model: embed, input: "paused"})).status, 503);
+  await control["POST /resources"]({action: "completion-only"});
+  await maintain();
+  assert.ok(loaded.has(first));
+  assert.ok(!events.some(event => event.unload));
+  releaseOld();
+  await stream.text();
+  await delay(10);
+  await maintain();
+  assert.deepEqual([...loaded], [small]);
+  await control["POST /resources"]({action: "resume"});
+  assert.equal((await post("/api/embed", {model: embed, input: "resumed"})).status, 200);
+});
+
+test("Adaptive can preload a learned auxiliary model without switching the live main", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ors-preload-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const profilePath = join(dir, "profiles.json");
+  const appID = "org.example.local-client";
+  const backend = JSON.stringify(["0.40.22", null, null, null, null, null]);
+  const now = Date.now();
+  const entries = [second, embed].map((name, i) => [String(i + 1).repeat(64), {
+    name, digest: name, backend, lastUsed: now, lastClient: appID, lastClientAt: now, lastTaskAt: now,
+    useScore: 3, loadMs: 1500,
+  }]);
+  writeFileSync(profilePath, JSON.stringify({schema: 1, rows: entries}));
+  const config = {...defaults(), workMode:"adaptive", preload:true, autocomplete:small};
+  const { post, loaded, maintain, events } = await setup(t, {options: {
+    store: {get: () => config}, profilePath, power: () => ({source:"ac", thermal:"nominal"}),
+    demandState: () => ({running:true, apps:[appID], changed:now}),
+    clock: () => now,
+  }});
+  await (await post("/api/chat", {model:first})).text();
+  await delay(10);
+  await maintain();
+  for (let attempt = 0; !loaded.has(embed) && attempt < 30; attempt++) await delay(10);
+  assert.deepEqual([...loaded], [small, first, embed]);
+  assert.ok(!events.some(event => event.unload));
 });
 
 for (const [mode, seconds] of [["eco", 180], ["balanced", 900], ["performance", -1]]) {

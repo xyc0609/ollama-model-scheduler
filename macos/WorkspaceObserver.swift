@@ -10,19 +10,22 @@ let state = root.appendingPathComponent("workspace.json")
 let configuration = root.appendingPathComponent("installation.json")
 let workspace = NSWorkspace.shared
 var associated = Set<String>()
-var last: Bool?
+var last: Set<String>?
+var wakeAt = 0.0
 
 func update() {
-  let active = workspace.runningApplications.contains { associated.contains($0.bundleIdentifier ?? "") }
-  guard last != active else { return }
-  let value: [String: Any] = ["running": active, "changed": Date().timeIntervalSince1970 * 1000,
+  let running = Set(workspace.runningApplications.compactMap(\.bundleIdentifier)).intersection(associated)
+  guard last != running else { return }
+  let value: [String: Any] = ["running": !running.isEmpty, "apps": running.sorted(),
+                             "changed": Date().timeIntervalSince1970 * 1000,
+                             "wakeAt": wakeAt,
                              "pid": ProcessInfo.processInfo.processIdentifier]
   do {
     let data = try JSONSerialization.data(withJSONObject: value)
     try data.write(to: state, options: .atomic)
-    last = active
+    last = running
   } catch { exit(1) }
-  if active, let url = URL(string: "http://127.0.0.1:\(port)/api/version") {
+  if !running.isEmpty, let url = URL(string: "http://127.0.0.1:\(port)/api/version") {
     URLSession.shared.dataTask(with: url).resume()
   }
 }
@@ -46,4 +49,10 @@ reloadConfiguration()
 let observation = workspace.observe(\.runningApplications, options: [.new]) { _, _ in
   DispatchQueue.main.async { update() }
 }
-withExtendedLifetime((changes, observation)) { RunLoop.main.run() }
+let wake = workspace.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+  object: nil, queue: .main) { _ in
+    wakeAt = Date().timeIntervalSince1970 * 1000
+    last = nil
+    update()
+  }
+withExtendedLifetime((changes, observation, wake)) { RunLoop.main.run() }

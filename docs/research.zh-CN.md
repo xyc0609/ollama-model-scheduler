@@ -1,5 +1,15 @@
 # 开源方案调研与选型
 
+## 2.3.0 调度、系统状态和优先级
+
+| 项目 | 检查的发行版与许可 | 采用方式 |
+|---|---|---|
+| [llama-swap](https://github.com/mostlygeek/llama-swap/releases/tag/v285) | v285，MIT | 参考模型 TTL、互斥组和独立加载健康检查。现有 Ollama 来负责 runner 进程，保留本项目的卸载确认和安全预算。 |
+| [Stats](https://github.com/exelban/stats/releases/tag/v3.1.5) | v3.1.5，MIT | 参考供电和热状态的数据分工。调度只读 Apple IOKit 和 Foundation 状态，不需要传感器映射或额外常驻进程。 |
+| [LiteLLM](https://github.com/BerriAI/litellm/releases/tag/v1.114.2) | v1.114.2，MIT 主体与单独许可的企业目录 | 参考优先级和后端拥堵降级。该项目面向跨服务路由并维护公开安全公告。本机单后端继续使用现有 Node 队列。 |
+
+此次核对了发行记录、许可证、公开安全页和运行要求，新增调度代码沿用项目的 MIT 许可。系统状态来自 Apple 公开接口，兼容性判断以本机 Ollama 的驻留清单和请求响应为依据。[llama-swap 配置](https://github.com/mostlygeek/llama-swap/blob/main/docs/config.example.yaml) · [Stats 安全页](https://github.com/exelban/stats/security) · [LiteLLM 许可证](https://github.com/BerriAI/litellm/blob/main/LICENSE) · [LiteLLM 安全公告](https://github.com/BerriAI/litellm/security/advisories)
+
 ## 2.0 的 macOS 实现选型
 
 2026 年 12 月 8 日从 GitHub 仓库 API 核实下列项目均未归档，许可证均为 MIT。最近推送反映仓库活动，不能代替安全审计。
