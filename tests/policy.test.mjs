@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { settingsStore } from "../control.mjs";
+import { settingsStore, activityLog, allocationGuard } from "../control.mjs";
 import { defaults, classify, admit, GiB, validate, predictedMemory, idleSeconds } from "../policy.mjs";
 import { modelQueue } from "../queue.mjs";
 
@@ -129,4 +129,23 @@ test("0.x settings migrate atomically, preserve per-tag edits and keep a byte-id
   assert.equal(readFileSync(join(dir,backups[0]),"utf8"),bytes);
   assert.deepEqual(settingsStore(dir).get(),cfg);
   assert.equal(defaults().autocomplete,"");
+});
+
+test("settings rotation keeps the original and the ten most recent backups", t => {
+  const dir = mkdtempSync(join(tmpdir(), "ors-rotation-"));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const store = settingsStore(dir);
+  store.save(defaults());
+  for (let i = 0; i < 16; i++) store.save({...store.get(), queueTimeoutSeconds: 60 + i});
+  const copies = readdirSync(dir).filter(name => name.endsWith(".bak"));
+  assert.equal(copies.length, 11);
+  const values = copies.map(name => JSON.parse(readFileSync(join(dir,name), "utf8")).queueTimeoutSeconds);
+  assert.ok(values.includes(180) && values.includes(74));
+  const journal = activityLog(dir);
+  for (let i = 0; i < 400; i++) journal.write(JSON.stringify({i, text: "x".repeat(3000)}));
+  assert.equal(journal.previous().at(-1).i, 399);
+  assert.ok(readFileSync(join(dir, "activity.jsonl")).length <= 512 * 1024);
+  assert.equal(allocationGuard(dir).read(), undefined);
+  writeFileSync(join(dir, "pending-allocation.json"), "{");
+  assert.deepEqual(allocationGuard(dir).read(), {corrupt: true});
 });

@@ -249,8 +249,8 @@ test("verified warm main, embedding and completion runners execute concurrently"
   await Promise.all([stream.text(), retrieval.text()]);
 });
 
-test("an unqualified backend serializes verified warm runners", async t => {
-  const { post, events, releaseOld, control } = await setup(t, { version: "99.0.0" });
+test("a backend without an Ollama version response uses serial dispatch", async t => {
+  const { post, events, releaseOld, control } = await setup(t, {version: "custom-backend"});
   for (const [path, body] of [["/api/chat", {model: first}], ["/api/embed", {model: embed, input: "query"}]])
     assert.equal((await post(path, body)).status, 200);
   const stream = await post("/api/chat", { model: first, stream: true });
@@ -276,6 +276,41 @@ test("cancelling a cold load keeps its reservation until the backend answers", a
   assert.ok((await control["GET /status"]()).execution.reservedBytes > 0);
   releaseOld();
   assert.equal((await next).status, 200);
+});
+
+test("a warm retrieval can finish while an old main switch is waiting", async t => {
+  let now = Date.now();
+  const { post, events, releaseOld } = await setup(t, {options: {clock: () => now}});
+  await (await post("/api/embed", {model: embed, input: "warm"})).text();
+  const stream = await post("/api/chat", {model: first, stream: true});
+  const swap = post("/api/chat", {model: second});
+  await delay(30);
+  now += 10_000;
+  assert.equal((await post("/api/embed", {model: embed, input: "parallel"})).status, 200);
+  assert.ok(!events.some(event => event.unload === first));
+  releaseOld();
+  await stream.text();
+  assert.equal((await swap).status, 200);
+});
+
+test("the load deadline does not terminate a ready stream", async t => {
+  const { post, releaseOld } = await setup(t, {options: {loadTimeoutMs: 80}});
+  const streaming = await post("/api/chat", {model: second, stream: true});
+  assert.equal(streaming.status, 200);
+  await delay(110);
+  releaseOld();
+  assert.equal(await streaming.text(), "one\ntwo\n");
+});
+
+test("a stuck load reaches its load deadline while inference is unlimited", async t => {
+  const { post, newRunner, releaseOld } = await setup(t, {delayNewRunner: true,
+    options: {loadTimeoutMs: 80, inferenceTimeoutMs: 0}});
+  const pending = post("/api/chat", {model: second});
+  await newRunner;
+  const response = await pending;
+  assert.equal(response.status, 504);
+  assert.match(await response.text(), /Model load timed out/u);
+  releaseOld();
 });
 
 test("per-model timers apply without locking a preferred main model", async t => {

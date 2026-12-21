@@ -561,6 +561,12 @@ struct Preferences: View {
           format: .number.precision(.fractionLength(2)).locale(locale))
         TextField(en ? "Queue timeout (seconds)" : "排队超时（秒）", value: $config.queueTimeoutSeconds, format: .number)
         if !app.legacyService {
+          TextField(en ? "Model load timeout (seconds)" : "模型加载超时（秒）",
+            value: Binding(get: { config.loadTimeoutSeconds ?? 300 },
+              set: { config.loadTimeoutSeconds = min(3600, max(5, $0)) }), format: .number)
+          TextField(en ? "Inference timeout (0 = unlimited)" : "推理超时（0 为不限，单位秒）",
+            value: Binding(get: { config.inferenceTimeoutSeconds ?? 0 },
+              set: { config.inferenceTimeoutSeconds = min(86400, max(0, $0)) }), format: .number)
           Toggle(en ? "Run tasks serially" : "串行处理任务",
             isOn: Binding(get: { config.serial == true }, set: { config.serial = $0 ? true : nil }))
           Text(config.serial == true ?
@@ -578,7 +584,10 @@ struct Preferences: View {
         LabeledContent(en ? "Dedicated completion" : "常驻补全模型", value: app.config.autocomplete.nonempty ?? (en ? "Choose in Models" : "可在模型页指定"))
         Button(en ? "Save advanced rules" : "保存高级规则") {
           var s = app.config; s.reserveGiB = config.reserveGiB; s.groups = config.groups; s.queueTimeoutSeconds = config.queueTimeoutSeconds
-          s.serial = config.serial; app.save(s)
+          s.serial = config.serial
+          s.loadTimeoutSeconds = config.loadTimeoutSeconds
+          s.inferenceTimeoutSeconds = config.inferenceTimeoutSeconds
+          app.save(s)
         }
         Text(app.status == nil ? (en ? "Service stopped" : "服务未运行") : (en ? "Service connected" : "服务已连接"))
         if !app.error.isEmpty { Text(decimalCapacityInMessage(app.error)).font(.caption.monospaced()).textSelection(.enabled) }

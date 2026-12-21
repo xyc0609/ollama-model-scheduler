@@ -13,11 +13,11 @@ import {
   key as modelKey,
   classify, validate,
   admit, estimateMemory, predictedMemory, evictionOrder, runnerLimit, idleSeconds, GiB,
-  macMemory, watchMemory,
+  macMemory, watchMemory, defaultLoadTimeoutSeconds,
   PolicyError as RequestError,
 } from "./policy.mjs";
 import { modelQueue } from "./queue.mjs";
-import { settingsStore, controlServer, activityLog, allocationGuard } from "./control.mjs";
+import { settingsStore, controlServer, activityLog, allocationGuard, trimProcessLog } from "./control.mjs";
 import { modelProfiles, profileKey } from "./profiles.mjs";
 import { localAttentionLayout } from "./layouts.mjs";
 import { pathToFileURL } from "node:url";
@@ -143,15 +143,50 @@ function startupGate(upstream, wake) {
   }
   return {
     async wait(signal) {
+      signal.throwIfAborted();
       if (!version) {
         if (Date.now() < retryAt) throw new RequestError(503, "Ollama is reconnecting");
         pending ??= probe().finally(() => { pending = undefined; });
-        await pending;
+        let abort;
+        try {
+          await Promise.race([pending, new Promise((_, reject) => {
+            abort = () => reject(signal.reason);
+            signal.addEventListener("abort", abort, { once: true });
+          })]);
+        } finally { signal.removeEventListener("abort", abort); }
       }
       signal.throwIfAborted();
     },
     version: () => version,
     reset() { version = undefined; },
+  };
+}
+
+function requestDeadline(client, loadMs, inferenceMs) {
+  const operation = new AbortController();
+  let timer, inferring = false;
+  function limit(ms, error) {
+    clearTimeout(timer);
+    if (ms > 0) {
+      timer = setTimeout(() => operation.abort(new RequestError(504, error)), ms);
+      timer.unref();
+    }
+  }
+  const cancelled = () => operation.abort(client.reason);
+  limit(loadMs, "Model load timed out");
+  return {
+    signal: operation.signal,
+    inference() {
+      if (inferring || operation.signal.aborted) return;
+      inferring = true;
+      limit(inferenceMs, "Inference timed out");
+      if (client.aborted) cancelled();
+      else client.addEventListener("abort", cancelled, { once: true });
+    },
+    close() {
+      clearTimeout(timer);
+      client.removeEventListener("abort", cancelled);
+    }
   };
 }
 
@@ -168,14 +203,18 @@ export function createScheduler({
   idleDebounce = 60_000,
   maintenanceInterval = 30_000,
   clock = Date.now,
+  systemClock = Date.now,
   wakeBackend,
   subscribeMemory,
   recoveryDelay = 12_000,
   backendConfig = {},
-  supportsParallel = version => qualifiedBackends.has(version),
+  supportsParallel = version => /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/u.test(version ?? ""),
+  loadTimeoutMs,
+  inferenceTimeoutMs,
   profilePath,
   loadGuard,
   backendProcess,
+  maintainLogs,
 }) {
   const startup = startupGate(upstream, wakeBackend);
   const history = journal?.previous() ?? [], metadata = new Map();
@@ -196,7 +235,8 @@ export function createScheduler({
   const phases = new Map();
   let budget = { total: 0, available: 0, pressure: "unknown" };
   let recoveringUntil = 0, warned = false, pressurePoint, pressureReleaseAt = 0;
-  let allocation, uncertainLoad = loadGuard?.read(), serialUntil = 0, failures = 0, lastConnection = "unknown";
+  let allocation, uncertainLoad = loadGuard?.read(), serialUntil = 0, parallelObserved = false;
+  let failures = 0, lastConnection = "unknown", wakeCheck = false, lastTick = systemClock();
   let catalog, catalogAt = 0, catalogPending, catalogRevision = 0, changesInFlight = 0;
   let gate = Promise.resolve();
   function withResources(action) {
@@ -270,6 +310,8 @@ export function createScheduler({
     if (error?.cause?.code === "ECONNREFUSED" && uncertainLoad) uncertainLoad.sawDisconnect = true;
     if (lastConnection === "down") return;
     lastConnection = "down";
+    parallelObserved = false;
+    serialUntil = 0;
     signatures.clear();
     metadata.clear();
     snapshotAt = -Infinity;
@@ -509,7 +551,25 @@ export function createScheduler({
     if (store.get().serial) return "manual-serial";
     if (!supportsParallel(startup.version()) || backendConfig.maxRunners === 1) return "unsupported-backend";
     if (serialUntil > clock()) return "backend-busy";
-    return "parallel";
+    return parallelObserved ? "parallel" : "observing-parallel";
+  }
+
+  function noticeWake() {
+    const now = clock();
+    const observed = systemClock();
+    const elapsed = observed - lastTick;
+    lastTick = observed;
+    if (elapsed < Math.max(45_000, maintenanceInterval * 2) && elapsed >= 0) return;
+    signatures.clear();
+    snapshotAt = -Infinity;
+    startup.reset();
+    parallelObserved = false;
+    serialUntil = 0;
+    pressurePoint = undefined;
+    recoveringUntil = now + recoveryDelay;
+    warned = true;
+    wakeCheck = true;
+    event("recovered", { reason: "system-resumed" });
   }
 
   async function planTask(job) {
@@ -520,7 +580,8 @@ export function createScheduler({
       if (changesInFlight || (initializing && !job.localOperation)) return { wait: "service-busy" };
       if (allocation) return { wait: "model-preparing" };
       const mode = parallelMode();
-      if (assignments.size && mode !== "parallel")
+      const canOverlap = mode === "parallel" || mode === "observing-parallel";
+      if (assignments.size && !canOverlap)
         return { wait: mode, barrier: clock() - job.at >= 4000 };
       if ([...assignments].some(task => task.job.lane === job.lane))
         return { wait: "lane-busy" };
@@ -537,8 +598,16 @@ export function createScheduler({
       if (!warm && uncertainLoad) return { wait: "load-unconfirmed" };
       if (assignments.size) {
         if (current && inUse(current))
-          return { wait: "lane-busy", barrier: !warm && clock() - job.at >= 4000 };
-        if (!warm) return { wait: "waiting-for-idle", barrier: clock() - job.at >= 4000 };
+          return { wait: "lane-busy" };
+        if (!warm) {
+          job.drainSince ??= clock();
+          return { wait: "waiting-for-idle", barrier: clock() - job.drainSince >= 2000 };
+        }
+        if (mode === "observing-parallel" && (assignments.size >= 2 ||
+            !current.digest || !Number.isSafeInteger(current.context_length) || current.context_length <= 0 ||
+            ![...assignments].every(assignment => assignment.at !== undefined && assignment.current?.digest &&
+              assignment.current.context_length > 0)))
+          return { wait: "verifying-parallel" };
       }
       const host = job.stop ? budget : await readBudget();
       let reservation = 0;
@@ -565,6 +634,8 @@ export function createScheduler({
       }
       signal.throwIfAborted();
       const task = { job, current, warm, at: undefined, reserved: reservation };
+      task.peers = [...assignments].filter(other => other.at !== undefined);
+      task.trial = mode === "observing-parallel" && task.peers.length > 0;
       assignments.add(task);
       if (!warm) allocation = task;
       scheduleMaintenance();
@@ -666,6 +737,10 @@ export function createScheduler({
 
   async function confirmInterruptedLoad() {
     if (!uncertainLoad) return;
+    if (uncertainLoad.corrupt) {
+      startupProblem = "load-unconfirmed";
+      return;
+    }
     const previous = uncertainLoad;
     const currentPID = await backendProcess?.();
     if (previous.sawDisconnect || (previous.backendPID && currentPID && previous.backendPID !== currentPID)) {
@@ -753,6 +828,7 @@ export function createScheduler({
       const route = url.pathname.replace(/\/$/u, "") || "/";
       const target = route + url.search;
       if (activeRequests > 64) throw new RequestError(429, "Too many pending requests");
+      noticeWake();
       await waitBackend(signal);
       if (req.method === "POST" && route.endsWith("/rerank")) await checkRankingRoute(route, signal);
       if (draining) throw new RequestError(503, "Scheduler is preparing to stop");
@@ -871,10 +947,34 @@ export function createScheduler({
           waitMs: Math.round(performance.now() - submitted) });
         if ([...assignments].some(other => other !== task && other.at !== undefined))
           event("parallel", { model: model.name, requestId });
-        let actual = current, answered = false, failed = false, guard, marked = false;
-        // A cold client disconnect stops delivery immediately. Keep the single
-        // allocation reservation until Ollama answers, then cancel its stream.
-        const upstreamSignal = task.warm ? signal : AbortSignal.timeout(240_000);
+        let actual = current, answered = false, failed = false, guard, marked = false, lastObserved;
+        const observable = !current || requestedContext > (current.context_length ?? 0);
+        const deadlines = requestDeadline(signal,
+          task.warm || !observable ? 0 : loadTimeoutMs ?? (cfg.loadTimeoutSeconds ?? defaultLoadTimeoutSeconds) * 1000,
+          inferenceTimeoutMs ?? (cfg.inferenceTimeoutSeconds ?? 0) * 1000);
+        if (task.warm) deadlines.inference();
+        const dispatchAt = performance.now();
+        function readyWith(row) {
+          if (allocation !== task) return;
+          deadlines.signal.throwIfAborted();
+          actual = task.current = row;
+          if (marked) { clearAllocationGuard(); marked = false; }
+          const id = modelKey(nameOf(row));
+          signatures.set(id, { option: signature, context: row.context_length });
+          if (!current || phases.has(job.model)) {
+            task.loadMs = Math.round(performance.now() - loadingAt);
+            if (Number.isFinite(budget.used)) task.hostPeak = Math.max(task.hostPeak ?? 0, budget.used);
+            event("resident-ready", { model: nameOf(row), digest: row.digest, group: lane, requestId,
+              elapsedMs: task.loadMs, since: leases.get(id)?.since });
+          }
+          const observedOptions = { ...task.profile, context: row.context_length || job.requestedContext };
+          task.reserved = Math.max(warmHeadroom, predictedMemory(model, observedOptions).peak - row.size);
+          confirmedModel = nameOf(row);
+          phases.delete(job.model);
+          allocation = undefined;
+          deadlines.inference();
+          queue.wake();
+        }
         try {
           if (!task.warm) {
             guard = { name: model.name, digest: model.digest, backendPID: await backendProcess?.() };
@@ -882,38 +982,44 @@ export function createScheduler({
             loadGuard?.mark(guard);
             marked = true;
           }
-          await relay(req, res, target, upstreamSignal, body, async response => {
+          if (!task.warm && observable) task.observe = async () => {
+            const running = await snapshot(undefined, 900);
+            const row = running.find(row => modelKey(nameOf(row)) === job.model &&
+              row.digest === model.digest && row.size > 0 && (!current || row.context_length > current.context_length));
+            if (!row) { lastObserved = undefined; return; }
+            if (lastObserved === row.digest + ":" + row.context_length) readyWith(row);
+            lastObserved = row.digest + ":" + row.context_length;
+          };
+          await relay(req, res, target, deadlines.signal, body, async response => {
             answered = true;
             if (!response.ok) {
               failed = true;
               if ([429, 503].includes(response.status) && assignments.size > 1) {
                 serialUntil = clock() + 60_000;
+                parallelObserved = false;
                 event("fallback", { requestId, reason: "backend-busy" });
               }
               if (marked) { clearAllocationGuard(); marked = false; }
               return;
             }
-            if (!task.warm) {
+            if (allocation === task) {
               actual = (await snapshot(undefined, 2500)).find(row => isSame(row, model));
               if (!actual) throw new RequestError(503, "Ollama did not confirm model load");
-              if (marked) { clearAllocationGuard(); marked = false; }
-              const id = modelKey(nameOf(actual));
-              signatures.set(id, { option: signature, context: actual.context_length });
-              if (!current || phases.has(job.model)) {
-                const observedHost = await readBudget(true);
-                task.hostPeak = Math.max(task.hostPeak ?? 0, observedHost.used ?? 0);
-                event("resident-ready", { model: nameOf(actual), digest: actual.digest, group: lane, requestId,
-                  elapsedMs: Math.round(performance.now() - loadingAt), since: leases.get(id)?.since });
-              }
-              task.loadMs = (!current || phases.has(job.model)) ? Math.round(performance.now() - loadingAt) : undefined;
-              const observedOptions = { ...task.profile, context: actual.context_length || job.requestedContext };
-              task.reserved = Math.max(warmHeadroom, predictedMemory(model, observedOptions).peak - actual.size);
-              allocation = undefined;
-              phases.delete(job.model);
+              readyWith(actual);
+            }
+            if (task.trial && task.peers.some(peer => assignments.has(peer))) {
+              parallelObserved = true;
               queue.wake();
             }
             confirmedModel = nameOf(actual);
           }, signal);
+          if (task.trial && !failed) {
+            if (task.peers.some(peer => assignments.has(peer))) parallelObserved = true;
+            else if (!parallelObserved && performance.now() - dispatchAt > 500) {
+              serialUntil = clock() + 30_000;
+              event("fallback", { requestId, reason: "parallel-unobserved" });
+            }
+          }
         } catch (error) {
           failed = !signal.aborted || (!task.warm && !answered);
           if (marked) {
@@ -923,6 +1029,7 @@ export function createScheduler({
           }
           throw error;
         } finally {
+          deadlines.close();
           phases.delete(job.model);
           if (actual?.size && !failed) {
             const lease = leases.get(modelKey(nameOf(actual)));
@@ -1242,6 +1349,7 @@ export function createScheduler({
     try {
       await withResources(async () => {
         if (draining || closed || initializing || changingSettings || changesInFlight) return;
+        noticeWake();
         const state = demandState?.();
         if (!activeRequests && !busy() && state && !state.running &&
             clock() - Math.max(lastUse, state.changed) >= idleDebounce && !uncertainLoad) {
@@ -1264,10 +1372,16 @@ export function createScheduler({
         for (const [id, until] of cooledUntil) if (until <= now) cooledUntil.delete(id);
         if (!leases.size && !allocation && !cfg.autocomplete && !startupProblem && !warned) return;
         let host = await readBudget();
+        if (wakeCheck) {
+          await waitBackend(AbortSignal.timeout(22_000));
+          await snapshot(undefined, 1500);
+          wakeCheck = false;
+        }
         if (allocation) {
           // Never race Ollama's one pending runner allocation. Peak samples
           // still run while it loads, and existing warm streams remain independent.
           if (Number.isFinite(host.used)) allocation.hostPeak = Math.max(allocation.hostPeak ?? 0, host.used);
+          try { await allocation.observe?.(); } catch { /* Keep the reservation until a verified reading. */ }
           return;
         }
         if (uncertainLoad) {
@@ -1324,6 +1438,7 @@ export function createScheduler({
   };
 
   function maintainSafely() {
+    maintainLogs?.();
     server.maintain().catch(() => {
       if (clock() - lastMaintenanceError > 30_000) event("error", { reason: "memory-check-failed" });
       lastMaintenanceError = clock();
@@ -1355,11 +1470,18 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const store = settingsStore(dir, process.env.RESIDENCY_AUTOCOMPLETE ?? defaults().autocomplete);
   const journal = activityLog(dir);
   const backendConfig = JSON.parse(process.env.RESIDENCY_BACKEND_CONFIG ?? "{}");
+  const label = process.env.RESIDENCY_SERVICE_LABEL;
+  let nextLogCheck = 0;
   const server = createScheduler({
     journal,
     backendConfig,
     profilePath: join(dir, "model-profiles.json"),
     loadGuard: allocationGuard(dir),
+    maintainLogs: label && /^org\.ollama-residency\.manager(?:\.test-[a-z0-9-]+)?$/.test(label) ? () => {
+      if (Date.now() < nextLogCheck) return;
+      nextLogCheck = Date.now() + 60_000;
+      for (const job of ["gateway", "backend", "workspace"]) trimProcessLog(join(dir, label + "." + job + ".log"));
+    } : undefined,
     backendProcess: backendID ? () => new Promise(resolve => {
       execFile("/bin/launchctl", ["print", backendID], { timeout: 1500 }, (error, output) => {
         resolve(error ? undefined : /^\s*pid = (\d+)$/m.exec(output)?.[1]);

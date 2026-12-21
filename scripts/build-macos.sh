@@ -3,6 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd -P)"
 output="${ORS_BUILD_OUT:-$root/dist}"
+if [[ -L "$output/Ollama Residency Scheduler.app" ]]; then
+  if [[ -n "${ORS_BUILD_OUT:-}" ]]; then
+    echo "Choose a staging directory without an installed app link." >&2
+    exit 1
+  fi
+  output="$root/work/build"
+fi
 mkdir -p "$output" work
 stage="$(mktemp -d /private/tmp/ors-build.XXXXXXXX)"
 trap 'rm -rf -- "$stage"' EXIT

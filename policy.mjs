@@ -20,6 +20,7 @@ export function key(name) {
 }
 
 export const residencySeconds = { eco: 180, balanced: 900, performance: -1 };
+export const defaultLoadTimeoutSeconds = 300;
 const idleRules = { immediate: 0, "idle-3": 180, "idle-5": 300, "idle-15": 900, "idle-30": 1800 };
 
 export function idleSeconds(model, config) {
@@ -55,7 +56,8 @@ function record(value) {
   return value && typeof value === "object" && !Array.isArray(value);
 }
 export function validate(config) {
-  if (!record(config) || Object.keys(config).some((k) => k !== "serial" && !Object.hasOwn(defaults(), k)))
+  const optional = ["serial", "loadTimeoutSeconds", "inferenceTimeoutSeconds"];
+  if (!record(config) || Object.keys(config).some((k) => !optional.includes(k) && !Object.hasOwn(defaults(), k)))
     throw new PolicyError(400, "Unknown setting");
   // Keep the legacy field round-trippable for rollback. Admission is memory based.
   bounded(config.maxResident, 1, 2, "maxResident");
@@ -64,6 +66,8 @@ export function validate(config) {
     throw new PolicyError(400, "Unknown work mode");
   config.idleSeconds = residencySeconds[config.workMode];
   bounded(config.queueTimeoutSeconds, 1, 86400, "queueTimeoutSeconds");
+  if (config.loadTimeoutSeconds !== undefined) bounded(config.loadTimeoutSeconds, 5, 3600, "loadTimeoutSeconds");
+  if (config.inferenceTimeoutSeconds !== undefined) bounded(config.inferenceTimeoutSeconds, 0, 86400, "inferenceTimeoutSeconds");
   if (config.serial !== undefined && typeof config.serial !== "boolean")
     throw new PolicyError(400, "Invalid parallel execution setting");
   if (

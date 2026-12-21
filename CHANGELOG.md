@@ -7,6 +7,8 @@
 - Learn bounded, local memory profiles by model digest, quantization, context and backend configuration. Support per-model idle and retention rules.
 - Show running and waiting tasks alongside live residency. Add model forecasts and grouped scheduling events.
 - Diagnose the service with a redacted local export and check GitHub Releases from Settings.
+- Separate queue, load and optional inference deadlines. Release a cold allocation only with backend evidence and let waiting model switches yield to eligible warm tasks.
+- Qualify warm-runner concurrency from Ollama's inventory and observed responses. Refresh readiness after a system pause and rotate scheduler-owned snapshots and logs.
 
 ## 2.1.3
 

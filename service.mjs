@@ -13,7 +13,7 @@ import {
   constants,
 } from "node:fs";
 import { defaults, migrateSettings, runnerLimit } from "./policy.mjs";
-import { settingsStore } from "./control.mjs";
+import { settingsStore, rotatePrivateBackups } from "./control.mjs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -30,7 +30,7 @@ const agents = join(homedir(), "Library/LaunchAgents");
 const label = "org.ollama-residency.manager" + (test ? "." + test : "");
 const domain = "gui/" + process.getuid();
 const statePath = join(root, "installation.json");
-const serviceVersion = 5;
+const serviceVersion = 6;
 const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
@@ -385,6 +385,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     { RESIDENCY_HOME: root, RESIDENCY_PORT: String(p), RESIDENCY_BACKEND_PORT: String(b),
       RESIDENCY_STARTUP: startup.mode, RESIDENCY_BACKEND_CONFIG: JSON.stringify(backendConfig),
       RESIDENCY_BACKEND_JOB: domain + "/" + backend,
+      RESIDENCY_SERVICE_LABEL: label,
       ...(startup.mode === "demand" ? { RESIDENCY_OWN_BACKEND: domain + "/" + backend } : {}) },
     startup.mode === "demand" ? { RunAtLoad: false, KeepAlive: false } : {},
   ]);
@@ -405,6 +406,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     legacyHash, legacyBackendHash,
     vendorLoginHeld: prior?.vendorLoginHeld ?? competingLogin(p),
     backup: rollbackDir,
+    runtime,
     port: p,
     backendPort: b,
     startup, version: serviceVersion,
@@ -488,6 +490,16 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
     } else await restore(s);
     throw e;
   }
+  try {
+    atomic(join(backup, "scheduler-managed.json"), { version: serviceVersion });
+    const paths = [backup, rollbackDir, prior?.runtime && dirname(prior.runtime), ...jobs.map(job => job.path)]
+      .filter(Boolean);
+    const prefix = join(root, "backups") + "/";
+    const preserve = paths.filter(path => path.startsWith(prefix))
+      .map(path => join(prefix, path.slice(prefix.length).split("/")[0]));
+    rotatePrivateBackups(join(root, "backups"), /^\d{4}-\d\d-\d\dT[\w.\d-]+Z-[a-f0-9]{8}$/,
+      5, { preserve, marker: "scheduler-managed.json" });
+  } catch { /* Preserve a working installation if rotation is unavailable. */ }
   return { active: true, backup, port: p };
 }
 

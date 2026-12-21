@@ -38,6 +38,7 @@ struct Settings: Codable {
   var groups = ["llm": 1, "autocomplete": 1, "embedding": 1, "reranker": 1, "auxiliary": 1]
   var models = [String: Rule]()
   var serial: Bool?
+  var loadTimeoutSeconds, inferenceTimeoutSeconds: Int?
 }
 struct Activity: Codable, Identifiable {
   var at, event: String
@@ -126,7 +127,7 @@ enum Tool {
       return bytes
     }.value
   }
-  static func request(_ route: String, body: Data? = nil, timeout: Int = 240) async throws -> Data {
+  static func request(_ route: String, body: Data? = nil, timeout: Int = 600) async throws -> Data {
     var args = [
       "--silent", "--show-error", "--fail-with-body", "--max-time", String(timeout), "--unix-socket",
       root.appendingPathComponent("control.sock").path, "http://localhost" + route,
@@ -199,6 +200,10 @@ func localized(_ code: String, _ en: Bool) -> String {
     "interrupted-load": ["网关恢复后清理中断的加载", "Interrupted load cleaned up after recovery"],
     "completion-retry": ["补全模型会在内存可用时重试", "Completion will retry when memory is available"],
     "service-busy": ["等待服务准备完成", "Waiting for the service to finish preparation"],
+    "system-resumed": ["系统唤醒后已重新检查调度状态", "Scheduling state refreshed after system wake"],
+    "verifying-parallel": ["等待确认后端并行能力", "Waiting to confirm backend concurrency"],
+    "observing-parallel": ["验证后端并行能力中", "Checking backend concurrency"],
+    "parallel-unobserved": ["暂时使用串行调度", "Temporarily using serial scheduling"],
     "global": ["跟随全局模式", "Follow global mode"], "prefer": ["优先保留", "Prefer keeping resident"],
     "always": ["持续驻留", "Keep resident"], "immediate": ["任务完成后释放", "Release after each task"],
     "idle-3": ["空闲 3 分钟后释放", "Release after 3 minutes idle"],
@@ -274,7 +279,7 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
     let installation = saved("installation.json", Installation.self)
-    legacyService = installed && (installation?.version ?? 0) < 5
+    legacyService = installed && (installation?.version ?? 0) < 6
     displayMemory = DisplayMemory.read()
     startup = installation?.startup
       ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())
