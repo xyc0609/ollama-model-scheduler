@@ -26,7 +26,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function setup(t, { stalled = false, delayNewRunner = false, version = "0.40.22",
+async function setup(t, { stalled = false, failNewRunner = false, delayNewRunner = false, version = "0.40.22",
   pressure = () => "normal", available = () => 120 * 1024 ** 3, options = {} } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
@@ -80,6 +80,10 @@ async function setup(t, { stalled = false, delayNewRunner = false, version = "0.
       events.push({ body, models: [...loaded], parallelWith: [...active] });
       active.add(body.model);
       res.on("close", () => active.delete(body.model));
+      if (failNewRunner && body.model === second) {
+        res.statusCode = 500;
+        return json({error: "fixture failed after allocation"});
+      }
       if (delayNewRunner && body.model === second) {
         initializing = true;
         markInitializing();
@@ -427,4 +431,20 @@ test("an identical manifest alias uses the protected runner and cannot release i
   assert.equal(events.at(-1).body.keep_alive,-1);
   assert.deepEqual([...loaded],[small,first]);
   assert.equal((await post("/api/generate",{model:smallAlias,keep_alive:0})).status,409);
+});
+
+test("an unqualified semantic version stays serial despite positive inventory", async t => {
+  const { post, control } = await setup(t, {version: "9.9.9"});
+  await (await post("/api/chat", {model: first})).text();
+  assert.equal((await control["GET /status"]()).execution.mode, "unsupported-backend");
+});
+
+test("a failed cold request releases only its newly created runner", async t => {
+  const { post, loaded, events } = await setup(t, {failNewRunner: true});
+  const response = await post("/api/chat", {model:second});
+  assert.equal(response.status, 500);
+  await response.text();
+  await (await post("/api/embed", {model:embed, input:"after failure"})).text();
+  assert.deepEqual([...loaded], [small, embed]);
+  assert.deepEqual(events.filter(e => e.unload).map(e => e.unload), [first, second]);
 });

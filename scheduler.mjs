@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -214,7 +214,7 @@ export function createScheduler({
   subscribeMemory,
   recoveryDelay = 12_000,
   backendConfig = {},
-  supportsParallel = version => /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/u.test(version ?? ""),
+  supportsParallel = version => qualifiedBackends.has(version),
   loadTimeoutMs,
   inferenceTimeoutMs,
   profilePath,
@@ -813,19 +813,41 @@ export function createScheduler({
   }
 
   async function relay(req, res, target, signal, body, ready, downstream = signal, observed) {
+    if (body !== undefined) {
+      // Fetch also enforces its own header and body inactivity timeouts. Use
+      // the operation deadline for the entire inference, including non-streams.
+      const headers = prepareHeaders(req.headers, { json: true });
+      headers.set("accept-encoding", "identity");
+      let response;
+      try {
+        response = await new Promise((resolve, reject) => {
+          const request = httpRequest(upstream + target, {
+            method: req.method, headers: Object.fromEntries(headers), signal,
+          }, resolve);
+          request.once("error", reject);
+          request.end(JSON.stringify(body));
+        });
+        const status = response.statusCode;
+        await ready({ status, ok: status >= 200 && status < 300 });
+        downstream.throwIfAborted();
+        res.writeHead(status, Object.fromEntries(prepareHeaders(response.headers)));
+        if (observed) {
+          await pipeline(response, observed.stream(response.headers["content-type"]), res, { signal: downstream });
+        } else await pipeline(response, res, { signal: downstream });
+      } catch (error) {
+        if (signal.aborted) throw signal.reason;
+        throw error;
+      } finally { response?.destroy(); }
+      return;
+    }
     const response = await fetch(upstream + target, {
       method: req.method,
-      headers: prepareHeaders(req.headers, { json: body !== undefined }),
+      headers: prepareHeaders(req.headers),
       signal,
       redirect: "manual",
-      ...(body !== undefined
-        ? { body: JSON.stringify(body) }
-        : !["GET", "HEAD"].includes(req.method)
-          ? { body: req, duplex: "half" }
-          : {}),
+      ...(!["GET", "HEAD"].includes(req.method) ? { body: req, duplex: "half" } : {}),
     });
     try {
-      if (ready) await ready(response);
       downstream.throwIfAborted();
       res.writeHead(
         response.status,
@@ -833,8 +855,7 @@ export function createScheduler({
       );
       if (response.body) {
         const source = Readable.fromWeb(response.body);
-        if (observed) await pipeline(source, observed.stream(response.headers.get("content-type") ?? ""), res, { signal: downstream });
-        else await pipeline(source, res, { signal: downstream });
+        await pipeline(source, res, { signal: downstream });
       }
       else res.end();
     } finally {
@@ -1005,10 +1026,11 @@ export function createScheduler({
           event("parallel", { model: model.name, requestId });
         let actual = current, answered = false, failed = false, guard, marked = false, lastObserved;
         const observable = !current || requestedContext > (current.context_length ?? 0);
+        const reconfiguring = !task.warm && hasLaunchOptions;
         const deadlines = requestDeadline(signal,
-          task.warm || !observable ? 0 : loadTimeoutMs ?? (cfg.loadTimeoutSeconds ?? defaultLoadTimeoutSeconds) * 1000,
+          task.warm || (!observable && !reconfiguring) ? 0 : loadTimeoutMs ?? (cfg.loadTimeoutSeconds ?? defaultLoadTimeoutSeconds) * 1000,
           inferenceTimeoutMs ?? (cfg.inferenceTimeoutSeconds ?? 0) * 1000);
-        if (task.warm) deadlines.inference();
+        if (task.warm || (!observable && !reconfiguring)) deadlines.inference();
         else if (!observable) deadlines.observeClient();
         const dispatchAt = performance.now();
         if (tracked) wire = responseMetrics(dispatchAt);
@@ -1084,7 +1106,7 @@ export function createScheduler({
           failed = !signal.aborted || (!task.warm && !answered);
           if (marked) {
             uncertainLoad = guard;
-            if (error.cause?.code === "ECONNREFUSED") uncertainLoad.sawDisconnect = true;
+            if ((error.cause?.code ?? error.code) === "ECONNREFUSED") uncertainLoad.sawDisconnect = true;
             startupProblem = "load-unconfirmed";
           }
           throw error;
@@ -1094,6 +1116,19 @@ export function createScheduler({
           if (actual?.size && !failed) {
             const lease = leases.get(modelKey(nameOf(actual)));
             if (lease) lease.lastUsed = clock();
+          }
+          if (wire?.observation.failed) failed = true;
+          if (failed && !task.warm && answered && !current && !model.protected) {
+            // A failed HTTP/stream response can leave a newly allocated runner.
+            // Never reclaim an inherited runner or a runner with a new owner.
+            try {
+              await withResources(async () => {
+                const orphan = (await snapshot(undefined, 1500)).find(row =>
+                  modelKey(nameOf(row)) === job.model && row.digest === model.digest);
+                if (orphan && !inUse(orphan, task))
+                  await unload([nameOf(orphan)], AbortSignal.timeout(unloadTimeout + 5000), requestId, "failed-load", task);
+              });
+            } catch { event("error", { reason: "failed-load-cleanup", requestId }); }
           }
           if (failed && !task.warm) {
             cooledUntil.set(job.model, clock() + 3000);
@@ -1133,7 +1168,7 @@ export function createScheduler({
         status: res.statusCode,
       });
     } catch (error) {
-      if (["ECONNREFUSED","ECONNRESET","UND_ERR_SOCKET"].includes(error.cause?.code))
+      if (["ECONNREFUSED","ECONNRESET","UND_ERR_SOCKET"].includes(error.cause?.code ?? error.code))
         disconnected(error);
       const cancelled = signal.aborted && !error.status;
       if (tracked) metrics.record(requestModel, cancelled ? "cancelled" : "failed", timings);
@@ -1480,7 +1515,7 @@ export function createScheduler({
     const now = clock();
     const constrained = warned || budget.paging || budget.recovering;
     const active = assignments.size > 0;
-    const interval = allocation ? (stopObservation ? 750 : 2500) :
+    const interval = uncertainLoad ? 2000 : allocation ? (stopObservation ? 750 : 2500) :
       constrained ? 2000 : active ? (stopObservation ? 12_000 : 4000) : maintenanceInterval;
     let next = now + Math.min(soon, interval);
     if (!allocation && !maintenance && !draining && !initializing && !changingSettings && !changesInFlight) {
@@ -1532,7 +1567,7 @@ export function createScheduler({
         const cfg = store.get();
         const now = clock();
         for (const [id, until] of cooledUntil) if (until <= now) cooledUntil.delete(id);
-        if (!leases.size && !allocation && !cfg.autocomplete && !startupProblem && !warned &&
+        if (!leases.size && !allocation && !uncertainLoad && !wakeCheck && !cfg.autocomplete && !startupProblem && !warned &&
             !resourceAction && !(cfg.preload && state?.apps?.length) && !metrics.dueMemory()) return;
         let host = await readBudget();
         if (wakeCheck) {
