@@ -18,31 +18,31 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/cache"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 # CLT 27.2 does not ship the new SwiftUI StateMacro plugin. The 26 SDK provides the property wrapper.
 if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; fi
-xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/Manager.swift macos/Pages.swift macos/Memory.swift macos/Components.swift macos/Support.swift -o "$app/Contents/MacOS/ResidencyManager"
+xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" src/macos/Manager.swift src/macos/Pages.swift src/macos/Memory.swift src/macos/Components.swift src/macos/Support.swift -o "$app/Contents/MacOS/ResidencyManager"
 mkdir -p "$app/Contents/Helpers"
-xcrun swiftc -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" macos/WorkspaceObserver.swift -o "$app/Contents/Helpers/workspace-observer"
+xcrun swiftc -O -target arm64-apple-macos14.0 -sdk "$sdk" -module-cache-path "$root/work/swift-cache" src/macos/WorkspaceObserver.swift -o "$app/Contents/Helpers/workspace-observer"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/Helpers/workspace-observer"
-xcrun clang -Os -Wall -Werror -target arm64-apple-macos14.0 -isysroot "$sdk" macos/activate.c -o "$app/Contents/Helpers/socket-launch"
+xcrun clang -Os -Wall -Werror -target arm64-apple-macos14.0 -isysroot "$sdk" src/macos/activate.c -o "$app/Contents/Helpers/socket-launch"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/Helpers/socket-launch"
 node_path="$(node -p 'process.execPath')"
 node_headers="${NODE_HEADERS:-$(dirname "$(dirname "$node_path")")/include/node}"
 if [[ -f "$node_headers/node_api.h" ]]; then
   monitor="$app/Contents/Resources/memory-monitor.node"
   xcrun clang -Os -Wall -Wextra -Werror -bundle -undefined dynamic_lookup \
-    -target arm64-apple-macos14.0 -isysroot "$sdk" -I "$node_headers" macos/memory-monitor.c macos/power.m \
+    -target arm64-apple-macos14.0 -isysroot "$sdk" -I "$node_headers" src/macos/memory-monitor.c src/macos/power.m \
     -framework Foundation -framework IOKit -o "$monitor"
   codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$monitor"
 else
   echo "Node-API headers unavailable. The gateway will use adaptive memory sampling."
 fi
-cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs profiles.mjs layouts.mjs adaptive.mjs telemetry.mjs resources.mjs mac-platform.mjs LICENSE "$app/Contents/Resources/"
-cp macos/AppIcon.icns "$app/Contents/Resources/"
-cp macos/Info.plist "$app/Contents/Info.plist"
+cp src/service.mjs src/scheduler.mjs src/policy.mjs src/queue.mjs src/control.mjs src/profiles.mjs src/layouts.mjs src/adaptive.mjs src/telemetry.mjs src/resources.mjs src/mac-platform.mjs LICENSE "$app/Contents/Resources/"
+cp src/macos/AppIcon.icns "$app/Contents/Resources/"
+cp src/macos/Info.plist "$app/Contents/Info.plist"
 xattr -cr "$app"
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app"
 codesign --verify --strict --verbose=2 "$app"
 ln -s /Applications "$stage/image/Applications"
-version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' macos/Info.plist)"
+version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' src/macos/Info.plist)"
 dmg="Ollama-Residency-Scheduler-$version-arm64.dmg"
 hdiutil create -quiet -volname "Ollama Residency Scheduler" -srcfolder "$stage/image" -format UDZO "$stage/$dmg"
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then codesign --sign "$SIGN_IDENTITY" "$stage/$dmg"; fi

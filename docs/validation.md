@@ -9,7 +9,7 @@ Local verification on 2026-12-22 and 2026-12-23. This is a candidate. The instal
 Both Apple Silicon (Node 26.13.1) and the Windows 11 ARM64 guest (Node 22.24.0) passed all 44 tests, with zero skipped. Both ran the same Node suite. These are controlled tests, including local HTTP fixtures. They exercise single-main switching, warm overlap and serial fallback, queue aging, cancellation, cold allocation barriers, load timeouts, failed-load cleanup, inherited runner protection, timers, memory guards, configuration backup rotation, pressure recovery, wake notification handling and API compatibility. The new tests include stale GPU data, UMA, partial multi-card readings, VRAM exhaustion, port-conflict rollback, paused backend recovery and simultaneous on-demand connections.
 
 ```sh
-node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
 ```
 
 GitHub Actions configuration was parsed locally. The hosted workflows have not run for this branch. CI builds each OS separately, checks the three artifact names against the common source version and calculates SHA-256 hashes. Only a manual request on a matching tag can prepare a draft.

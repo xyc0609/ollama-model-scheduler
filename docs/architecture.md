@@ -2,7 +2,7 @@
 
 ## Shared scheduler and platform boundaries
 
-Both managers package the same JavaScript modules and derive the application version from `macos/Info.plist`. The model policy, queue, request gateway, configuration validation, caller registry, profiles, adaptive mode and bounded performance history have a single implementation. The Mac adapter supplies Mach memory data, power information and launchd integration. The Windows host supplies physical RAM, hardware snapshots and session state. The shared resource functions never pool shared RAM with VRAM. See the [hardware notes](hardware.md).
+Both managers package the same JavaScript modules and derive the application version from `src/macos/Info.plist`. The model policy, queue, request gateway, configuration validation, caller registry, profiles, adaptive mode and bounded performance history have a single implementation. The Mac adapter supplies Mach memory data, power information and launchd integration. The Windows host supplies physical RAM, hardware snapshots and session state. The shared resource functions never pool shared RAM with VRAM. See the [hardware notes](hardware.md).
 
 The queue has independent waiting, model loading and optional inference deadlines. The inference transport streams bytes with an abort signal. A long gap between chunks has no implicit four-minute limit. Unknown versions and incomplete runtime proofs keep dispatch serial. A qualified backend can attempt two warm requests in separate lanes with matching runner signatures and verified headroom. Failed observation or a wake event invalidates overlap assumptions. A failed initial load may reclaim its own newly observed runner. Existing runners remain protected.
 

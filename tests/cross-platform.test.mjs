@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { configEnvelope, validateEnvelope } from "../control.mjs";
-import { GiB, defaults } from "../policy.mjs";
-import { executionDevice, graphicsBudget, ramRequirement, reclaimableRAM, windowsMemory } from "../resources.mjs";
-import { createWindowsHost } from "../windows/agent.mjs";
+import { configEnvelope, validateEnvelope } from "../src/control.mjs";
+import { GiB, defaults } from "../src/policy.mjs";
+import { executionDevice, graphicsBudget, ramRequirement, reclaimableRAM, windowsMemory } from "../src/resources.mjs";
+import { createWindowsHost } from "../src/windows/agent.mjs";
 
 const card = {unified:false,dedicated:8*GiB,used:GiB,shared:12*GiB};
 test("shared memory, UMA and ambiguous placements never expand available RAM", () => {

@@ -5,8 +5,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { createScheduler } from "../scheduler.mjs";
-import { defaults, macMemory, runnerLimit, GiB } from "../policy.mjs";
+import { createScheduler } from "../src/scheduler.mjs";
+import { defaults, macMemory, runnerLimit, GiB } from "../src/policy.mjs";
 
 const completion = process.env.ORS_COMPLETION;
 const main = process.env.ORS_MAIN;

@@ -69,7 +69,7 @@ node scripts/build-windows.mjs arm64 --verify
 在配有 Apple 命令行工具和 Node.js 22 或以上版本的 Apple 芯片 Mac 上执行以下命令。
 
 ```sh
-node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
 bash scripts/build-macos.sh
 ```
 

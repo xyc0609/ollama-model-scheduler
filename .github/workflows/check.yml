@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+      - run: node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
       - run: bash scripts/build-macos.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -47,7 +47,7 @@ jobs:
         with:
           node-version: '22'
           architecture: ${{ matrix.arch }}
-      - run: node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+      - run: node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
       - run: node scripts/build-windows.mjs ${{ matrix.arch }} --verify
       - uses: actions/upload-artifact@v4
         with:
@@ -67,7 +67,7 @@ jobs:
           path: packages
       - name: Require all packages to match the source version
         run: |
-          version="$(python3 -c "import plistlib; print(plistlib.load(open('macos/Info.plist','rb'))['CFBundleShortVersionString'])")"
+          version="$(python3 -c "import plistlib; print(plistlib.load(open('src/macos/Info.plist','rb'))['CFBundleShortVersionString'])")"
           cd packages
           prefix="Ollama-Residency-Scheduler-$version"
           sha256sum "$prefix-arm64.dmg" "$prefix-windows-arm64-setup.exe" "$prefix-windows-x64-setup.exe" > SHA256SUMS
@@ -94,7 +94,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="$(python3 -c "import plistlib; print(plistlib.load(open('macos/Info.plist','rb'))['CFBundleShortVersionString'])")"
+          version="$(python3 -c "import plistlib; print(plistlib.load(open('src/macos/Info.plist','rb'))['CFBundleShortVersionString'])")"
           test "$GITHUB_REF_NAME" = "v$version"
           (cd packages && sha256sum -c SHA256SUMS)
           extra=()

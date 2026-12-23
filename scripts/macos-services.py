@@ -8,4 +8,4 @@ import sys
 node = shutil.which("node")
 if not node:
     raise SystemExit("Install Node.js 22 or newer first.")
-os.execv(node, [node, str(Path(__file__).with_name("service.mjs")), *sys.argv[1:]])
+os.execv(node, [node, str(Path(__file__).resolve().parents[1] / "src" / "service.mjs"), *sys.argv[1:]])

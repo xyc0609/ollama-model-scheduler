@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { settingsStore, activityLog, allocationGuard, callerRegistry } from "../control.mjs";
-import { defaults, classify, admit, GiB, validate, predictedMemory, idleSeconds, safeContextLength } from "../policy.mjs";
-import { modelQueue } from "../queue.mjs";
-import { adaptivePolicy, schedulingPriority } from "../adaptive.mjs";
-import { responseMetrics, performanceStore } from "../telemetry.mjs";
+import { settingsStore, activityLog, allocationGuard, callerRegistry } from "../src/control.mjs";
+import { defaults, classify, admit, GiB, validate, predictedMemory, idleSeconds, safeContextLength } from "../src/policy.mjs";
+import { modelQueue } from "../src/queue.mjs";
+import { adaptivePolicy, schedulingPriority } from "../src/adaptive.mjs";
+import { responseMetrics, performanceStore } from "../src/telemetry.mjs";
 import { finished } from "node:stream/promises";
 import { performance } from "node:perf_hooks";
 

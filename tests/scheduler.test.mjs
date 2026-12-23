@@ -6,8 +6,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaults } from "./policy.mjs";
-import { createScheduler } from "./scheduler.mjs";
+import { defaults } from "../src/policy.mjs";
+import { createScheduler } from "../src/scheduler.mjs";
 
 const small = "autocomplete:7b";
 const first = "chat:27b";

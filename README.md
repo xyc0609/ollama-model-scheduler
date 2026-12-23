@@ -69,7 +69,7 @@ node scripts/build-windows.mjs arm64 --verify
 On an Apple Silicon Mac with Apple Command Line Tools and Node 22+, run the following in the project directory.
 
 ```sh
-node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
 bash scripts/build-macos.sh
 ```
 
