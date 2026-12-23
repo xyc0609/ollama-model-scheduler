@@ -203,6 +203,19 @@ struct ResourceMenu: View {
 
   var body: some View {
     Menu(en ? "Resources" : "资源管理") {
+      Menu(en ? "Work mode" : "工作模式") {
+        ForEach(["eco", "balanced", "performance", "adaptive"], id: \.self) { mode in
+          Button {
+            var settings = app.config
+            settings.workMode = mode
+            app.save(settings)
+          } label: {
+            if app.config.workMode == mode { Label(localized(mode, en), systemImage: "checkmark") }
+            else { Text(localized(mode, en)) }
+          }
+        }
+      }
+      Divider()
       Button(localized("release-support", en)) { app.manageResources("release-support") }
       Button(localized("completion-only", en)) { app.manageResources("completion-only") }
       Divider()
@@ -392,6 +405,7 @@ private struct PerformanceReport: Decodable {
   }
   struct Sample: Decodable, Identifiable {
     var at, used, total: Double
+    var cpu: Double?
     var pressure: String
     var id: Double { at }
     var date: Date { Date(timeIntervalSince1970: at / 1000) }
@@ -408,6 +422,7 @@ struct PerformanceControls: View {
   @State private var expanded = false
   @State private var hours = 24
   @State private var model = ""
+  @State private var kind = ""
   @State private var report: PerformanceReport?
   @State private var reading = false
   @State private var error = false
@@ -428,6 +443,12 @@ struct PerformanceControls: View {
               Text(app.title(for: $0)).tag($0)
             }
           }.labelsHidden().accessibilityLabel(en ? "Model" : "模型")
+          Picker(en ? "Task" : "任务类型", selection: $kind) {
+            Text(en ? "All tasks" : "全部任务").tag("")
+            ForEach(["llm", "autocomplete", "embedding", "embedding-batch", "reranker", "auxiliary"], id: \.self) {
+              Text(localized($0, en)).tag($0)
+            }
+          }.labelsHidden().accessibilityLabel(en ? "Task type" : "任务类型")
           Button { Task { await read() } } label: { Image(systemName: "arrow.clockwise") }
             .help(en ? "Refresh performance" : "刷新性能统计")
           if reading { ProgressView().controlSize(.small) }
@@ -436,7 +457,7 @@ struct PerformanceControls: View {
         if let report { statistics(report) }
       }.padding(.vertical, 6)
     }
-    .task(id: "\(expanded)-\(hours)-\(model)") {
+    .task(id: "\(expanded)-\(hours)-\(kind)-\(model)") {
       if expanded { await read() }
     }
   }
@@ -469,6 +490,10 @@ struct PerformanceControls: View {
           } ?? (en ? "No measurement" : "暂无可用测量"))
         }
         if let latest = report.memory.last {
+          if let cpu = latest.cpu {
+            LabeledContent(en ? "CPU at last sample" : "最近采样 CPU 使用率",
+              value: (cpu / 100).formatted(.percent.precision(.fractionLength(1)).locale(locale)))
+          }
           LabeledContent(en ? "System memory history" : "系统内存历史", value: gigabytes(latest.used, locale: locale))
           if report.memory.count > 1 {
             Chart(report.memory) { sample in
@@ -485,23 +510,23 @@ struct PerformanceControls: View {
   }
 
   private func read() async {
-    let selectedModel = model, selectedHours = hours
+    let selectedModel = model, selectedHours = hours, selectedKind = kind
     reading = true
     error = false
-    defer { if selectedModel == model && selectedHours == hours { reading = false } }
+    defer { if selectedModel == model && selectedHours == hours && selectedKind == kind { reading = false } }
     do {
       let data: Data
       if app.status?.resources != nil {
-        let payload = try JSONSerialization.data(withJSONObject: ["model": selectedModel, "hours": selectedHours])
+        let payload = try JSONSerialization.data(withJSONObject: ["model": selectedModel, "hours": selectedHours, "kind": selectedKind])
         data = try await Tool.request("/performance", body: payload, timeout: 5)
       } else {
-        data = try await Tool.service(["performance", String(selectedHours), selectedModel])
+        data = try await Tool.service(["performance", String(selectedHours), selectedModel, selectedKind])
       }
-      if !Task.isCancelled && model == selectedModel && hours == selectedHours {
+      if !Task.isCancelled && model == selectedModel && hours == selectedHours && kind == selectedKind {
         report = try JSONDecoder().decode(PerformanceReport.self, from: data)
       }
     } catch {
-      if !Task.isCancelled && model == selectedModel && hours == selectedHours { self.error = true }
+      if !Task.isCancelled && model == selectedModel && hours == selectedHours && kind == selectedKind { self.error = true }
     }
   }
 }

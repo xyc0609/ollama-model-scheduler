@@ -1,5 +1,21 @@
 # 开源方案调研与选型
 
+## 3.0.0-rc.1 跨平台调研
+
+2026 年 12 月 21 日核对 GitHub 仓库、上游源码、公开维护活动和许可证。这些仓库均可见近期更新。下面记录适用范围和采用方式，后续打包仍需要单独核对所用系统组件与发行版的安全公告。
+
+| 项目 | 许可与维护观察 | 选择及限制 |
+|---|---|---|
+| [Ollama 调度器](https://github.com/ollama/ollama/blob/main/server/sched.go) | MIT，近期有提交 | 复用原生模型管理、[运行清单](https://docs.ollama.com/api/ps)、嵌入和保活接口。更新版本后重新核对驻留与并行证据。 |
+| [llama-swap](https://github.com/mostlygeek/llama-swap) | MIT，近期有提交 | 参考互斥和空闲释放。沿用现有队列及单一 Ollama 后端，避免重复代理。 |
+| [Stats](https://github.com/exelban/stats) | MIT，近期有提交 | 参考独立系统采样方式，Mac 沿用自带 IOKit 和 Mach 接口。 |
+| [LiteLLM](https://github.com/BerriAI/litellm/blob/main/LICENSE) | 主体 MIT，企业目录独立授权，近期有提交 | 参考负载管理和优先级思路，避免附加 Python 网关、云路由和凭据管理。 |
+| [WinSW](https://github.com/winsw/winsw) | MIT，2.x 稳定线及 3.x 预发布线 | 机器级服务包装会增加安装权限和恢复范围。本项目用每用户托盘、原生 Job 和登录项。 |
+| [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) | MPL-2.0，近期有提交 | 仅尝试只读查询已有 WMI 温度数据，缺失时降级。无捆绑组件与内核驱动。 |
+| [WPF](https://github.com/dotnet/wpf) / [WinForms](https://github.com/dotnet/winforms) | MIT 仓库，均有近期更新 | 使用系统 .NET Framework 提供的桌面控件和托盘。按机器架构选择 CLR，复用现有图标。 |
+
+显存统计按适配器计数器读取。[DXGI 进程预算](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo)只反映调用进程可见的用量和预算，因此不能直接用作整机显存占用。跨平台持续集成采用 [GitHub 托管运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)，实际 GPU 能力另行在硬件上验收。
+
 ## 2.3.0 调度、系统状态和优先级
 
 | 项目 | 检查的发行版与许可 | 采用方式 |

@@ -1,9 +1,7 @@
 import os from "node:os";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { createRequire } from "node:module";
+import { ramRequirement } from "./resources.mjs";
+export { macMemory, watchMemory, platformPower } from "./mac-platform.mjs";
 
-const execute = promisify(execFile);
 export const GiB = 1024 ** 3;
 export class PolicyError extends Error {
   constructor(status, message) {
@@ -24,7 +22,9 @@ export const defaultLoadTimeoutSeconds = 300;
 const idleRules = { immediate: 0, "idle-3": 180, "idle-5": 300, "idle-15": 900, "idle-30": 1800 };
 export const taskKinds = ["llm", "autocomplete", "embedding", "reranker", "auxiliary", "embedding-batch"];
 export function validBundleID(value) {
-  return typeof value === "string" && /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+$/u.test(value) && value.length <= 240;
+  return typeof value === "string" && value.length <= 240 &&
+    (/^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+$/u.test(value) ||
+      /^[\p{L}\p{N}_-][\p{L}\p{N}_. ()-]*\.exe$/iu.test(value));
 }
 
 export function idleSeconds(model, config, adaptiveSeconds) {
@@ -127,61 +127,6 @@ export function validate(config) {
       bounded(rule.idleSeconds, 1, 86400, "model idle seconds");
   }
   return config;
-}
-
-let nativeMemory;
-if (process.platform === "darwin") {
-  try { nativeMemory = createRequire(import.meta.url)("./memory-monitor.node"); } catch { /* Source checkout or older runtime. */ }
-}
-export function watchMemory(callback) {
-  return nativeMemory?.watch(callback);
-}
-export function platformPower() {
-  return nativeMemory?.power?.();
-}
-
-// Available is conservative admission headroom, distinct from the Home gauge.
-let pendingMemory,
-  lastMemory,
-  sampledAt = 0;
-export async function macMemory(fresh = false) {
-  if (process.platform !== "darwin")
-    throw new PolicyError(503, "Unsupported memory pressure provider");
-  if (!fresh && lastMemory && Date.now() - sampledAt < 500) return lastMemory;
-  if (!pendingMemory)
-    pendingMemory = (async () => {
-      const opts = { timeout: 3000, env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" } };
-      const reading = nativeMemory?.sample();
-      if (reading && Number.isFinite(reading.available) && reading.pressure !== "unknown") {
-        sampledAt = Date.now();
-        return (lastMemory = reading);
-      }
-      const [vm, pressure, swap] = await Promise.all([
-        execute("/usr/bin/vm_stat", [], opts),
-        execute("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], opts),
-        execute("/usr/sbin/sysctl", ["-n", "vm.swapusage"], opts).catch(() => null),
-      ]);
-      const number = (regex) => Number(regex.exec(vm.stdout)?.[1]);
-      const page = number(/page size of (\d+)/);
-      const total = os.totalmem();
-      const compressed = page * number(/Pages occupied by compressor:\s+(\d+)/);
-      const used = page * (
-        Math.max(0, number(/Anonymous pages:\s+(\d+)/) - number(/Pages purgeable:\s+(\d+)/)) +
-        number(/Pages wired down:\s+(\d+)/)
-      ) + compressed;
-      const reclaimable = page * (number(/Pages free:\s+(\d+)/) + number(/Pages inactive:\s+(\d+)/));
-      const available = Math.max(0, Math.min(reclaimable, total - used));
-      const level = { 1: "normal", 2: "warning", 4: "critical" }[pressure.stdout.trim()];
-      if (!Number.isFinite(available) || !level)
-        throw new PolicyError(503, "Cannot measure system memory");
-      sampledAt = Date.now();
-      const usedSwap = /used\s*=\s*([\d.]+)([KMG])/i.exec(swap?.stdout ?? "");
-      return (lastMemory = { total, used, available, pressure: level, compressed,
-        swap: usedSwap ? Number(usedSwap[1]) * 1024 ** "KMG".indexOf(usedSwap[2].toUpperCase()) * 1024 : undefined });
-    })().finally(() => {
-      pendingMemory = undefined;
-    });
-  return pendingMemory;
 }
 
 export function classify(tag, show, config) {
@@ -312,7 +257,7 @@ export function admit(model, host, config, options = {}) {
   if (extra === 0) return;
   if (host.pressure !== "normal")
     throw new PolicyError(503, `System memory pressure: ${host.pressure}`);
-  const need = extra + config.reserveGiB * GiB + (options.reservedBytes ?? 0);
+  const need = ramRequirement(extra, host, options) + config.reserveGiB * GiB + (options.reservedBytes ?? 0);
   if (!Number.isFinite(need) || !Number.isFinite(host.available))
     throw new PolicyError(503, "Cannot verify memory budget");
   if (need > host.available)

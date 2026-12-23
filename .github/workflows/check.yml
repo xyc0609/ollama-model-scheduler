@@ -3,19 +3,100 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      prepare_draft:
+        description: Create a draft only when running on a matching version tag
+        required: false
+        default: false
+        type: boolean
+
 permissions:
   contents: read
+
 jobs:
   macos:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test scheduler.test.mjs tests/policy.test.mjs
+      - run: node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
       - run: bash scripts/build-macos.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: arm64-local-candidate
+          name: candidate-macos-arm64
           path: dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: ${{ matrix.arch }}
+      - run: node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+      - run: node scripts/build-windows.mjs ${{ matrix.arch }} --verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-windows-${{ matrix.arch }}
+          path: dist/*-setup.exe
+          if-no-files-found: error
+
+  bundle:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-*
+          merge-multiple: true
+          path: packages
+      - name: Require all packages to match the source version
+        run: |
+          version="$(python3 -c "import plistlib; print(plistlib.load(open('macos/Info.plist','rb'))['CFBundleShortVersionString'])")"
+          cd packages
+          prefix="Ollama-Residency-Scheduler-$version"
+          sha256sum "$prefix-arm64.dmg" "$prefix-windows-arm64-setup.exe" "$prefix-windows-x64-setup.exe" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-builds
+          path: packages/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft && github.ref_type == 'tag'
+    needs: bundle
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-builds
+          path: packages
+      - name: Prepare a draft for human review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 -c "import plistlib; print(plistlib.load(open('macos/Info.plist','rb'))['CFBundleShortVersionString'])")"
+          test "$GITHUB_REF_NAME" = "v$version"
+          (cd packages && sha256sum -c SHA256SUMS)
+          extra=()
+          if [[ "$version" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" packages/* --verify-tag --draft "${extra[@]}" --generate-notes

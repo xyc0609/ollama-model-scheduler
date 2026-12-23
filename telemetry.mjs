@@ -1,3 +1,4 @@
+import { taskKinds, PolicyError } from "./policy.mjs";
 import { Transform } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { readFileSync, statSync } from "node:fs";
@@ -126,6 +127,7 @@ export function performanceStore(path, clock = Date.now) {
   return {
     record(model, result, values = {}) {
       const row = { at: clock(), model, result };
+      if (taskKinds.includes(values.kind)) row.kind = values.kind;
       for (const field of ["tokensPerSecond", "firstTokenMs", "loadMs", "waitMs", "inferenceMs", "estimateErrorBytes"]) {
         if (numeric(values[field])) row[field] = Math.round(values[field] * 100) / 100;
       }
@@ -139,14 +141,20 @@ export function performanceStore(path, clock = Date.now) {
       const prior = memory.at(-1);
       const elapsed = prior ? clock() - prior.at : Infinity;
       if (elapsed < 300_000 && (elapsed < 30_000 || prior.pressure === host.pressure)) return;
-      memory.push({ at: clock(), used: host.used, total: host.total, pressure: host.pressure });
+      const row = { at: clock(), used: host.used, total: host.total, pressure: host.pressure };
+      if (numeric(host.cpu)) row.cpu = host.cpu;
+      if (numeric(host.graphics?.load)) row.gpu = host.graphics.load;
+      if (numeric(host.graphics?.used)) row.vram = host.graphics.used;
+      if (numeric(host.graphics?.total)) row.vramTotal = host.graphics.total;
+      memory.push(row);
       while (memory.length > memoryLimit || clock() - memory[0].at > week) memory.shift();
       save();
     },
-    query(model, range) {
+    query(model, range, kind = "") {
+      if (kind !== "" && !taskKinds.includes(kind)) throw new PolicyError(400, "Unknown task type");
       const cutoff = clock() - range;
       const recent = tasks.filter(row => row.at >= cutoff);
-      const selected = recent.filter(row => !model || row.model === model);
+      const selected = recent.filter(row => (!model || row.model === model) && (!kind || row.kind === kind));
       const successful = selected.filter(row => row.result === "success");
       const failed = selected.filter(row => row.result === "failed").length;
       return {

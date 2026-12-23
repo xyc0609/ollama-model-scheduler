@@ -26,7 +26,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function setup(t, { stalled = false, failNewRunner = false, delayNewRunner = false, version = "0.40.22",
+async function setup(t, { vram = () => undefined, graphics = () => undefined, stalled = false, failNewRunner = false, delayNewRunner = false, version = "0.40.22",
   pressure = () => "normal", available = () => 120 * 1024 ** 3, options = {} } = {}) {
   const loaded = new Set([small, first]);
   const events = [];
@@ -56,7 +56,7 @@ async function setup(t, { stalled = false, failNewRunner = false, delayNewRunner
         });
       if (req.url === "/api/ps") {
         if (initializing) res.statusCode = 503;
-        return json({ models: [...loaded].map((name) => ({ name, digest: name, size: 1024 ** 3, context_length: 4096 })) });
+        return json({ models: [...loaded].map((name) => ({ name, digest: name, size: 1024 ** 3, size_vram:vram(name), context_length: 4096 })) });
       }
       const pieces = [];
       for await (const chunk of req) pieces.push(chunk);
@@ -105,7 +105,7 @@ async function setup(t, { stalled = false, failNewRunner = false, delayNewRunner
     unloadTimeout: 250,
     recoveryDelay: 80,
     ...options,
-    memory: async () => ({ available: available(), total: 128 * 1024 ** 3, pressure: pressure() }),
+    memory: async () => ({ graphics:graphics(), available: available(), total: 128 * 1024 ** 3, pressure: pressure() }),
     log() {},
   });
   const gateway = await listen(t, scheduler);
@@ -447,4 +447,19 @@ test("a failed cold request releases only its newly created runner", async t => 
   await (await post("/api/embed", {model:embed, input:"after failure"})).text();
   assert.deepEqual([...loaded], [small, embed]);
   assert.deepEqual(events.filter(e => e.unload).map(e => e.unload), [first, second]);
+});
+
+test("VRAM pressure releases an idle GPU helper, preserves CPU runners and rejects unsafe allocations", async t => {
+  let pressure = "normal";
+  const {post,loaded,maintain,events} = await setup(t, {
+    graphics:()=>({pressure}), vram:name=>name === embed || name === small ? 1024**3 : 0
+  });
+  assert.equal((await post("/api/embed",{model:embed,input:"test"})).status,200);
+  pressure = "warning";
+  await maintain();
+  assert.deepEqual([...loaded],[small,first]);
+  assert.deepEqual(events.filter(row=>row.unload).map(row=>row.unload),[embed]);
+  pressure = "critical";
+  assert.equal((await post("/api/chat",{model:second})).status,503);
+  assert.deepEqual([...loaded],[small,first]);
 });

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+import plistlib
 from pathlib import Path
 import socket
 import statistics
@@ -22,7 +23,7 @@ import urllib.error
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Ollama Residency Scheduler.app"
 BASELINE = Path(os.getenv("ORS_BASELINE", ROOT / "dist" / APP_NAME))
-CANDIDATE = Path(os.getenv("ORS_CANDIDATE", ROOT / "dist/2.2.0-candidate" / APP_NAME))
+CANDIDATE = Path(os.getenv("ORS_CANDIDATE", ROOT / "work/build" / APP_NAME))
 EXE = "/Applications/Ollama.app/Contents/Resources/ollama"
 MAIN = os.getenv("ORS_MAIN", "qwen4:35b-a3b-nvfp4")
 SECOND = os.getenv("ORS_SECOND", "muse-glimmer:30b-mxfp8-dflash")
@@ -30,8 +31,13 @@ CODE = os.getenv("ORS_COMPLETION", "qwen2.5-coder:7b-base")
 EMBED = os.getenv("ORS_EMBEDDING", "bge-m3:latest")
 LONG = os.getenv("ORS_CONTEXT_MODEL", "qwen3-coder-next:80b-a3b-q4_K_M")
 SAMPLES = int(os.getenv("ORS_SAMPLES", "12"))
-BASELINE_VERSION = os.getenv("ORS_BASELINE_VERSION", "2.1.3")
-CANDIDATE_VERSION = os.getenv("ORS_CANDIDATE_VERSION", "2.2.0")
+def package_version(app, fallback):
+    info = app / "Contents/Info.plist"
+    return plistlib.loads(info.read_bytes())["CFBundleShortVersionString"] if info.is_file() else fallback
+
+
+BASELINE_VERSION = os.getenv("ORS_BASELINE_VERSION", package_version(BASELINE, "baseline"))
+CANDIDATE_VERSION = os.getenv("ORS_CANDIDATE_VERSION", package_version(CANDIDATE, "candidate"))
 SYSTEMS = set(os.getenv("ORS_SYSTEMS", f"native,{BASELINE_VERSION},{CANDIDATE_VERSION}").split(","))
 GIB = 1 << 30
 
@@ -271,6 +277,8 @@ def verify_long_context(front, back, resources_dir):
 
 
 def main():
+    if BASELINE_VERSION == CANDIDATE_VERSION or BASELINE.resolve() == CANDIDATE.resolve():
+        raise RuntimeError("Choose separate baseline and candidate builds and distinct version labels")
     with tempfile.TemporaryDirectory(prefix="ors-live-", dir="/private/tmp") as folder:
         data = Path(folder)
         back = endpoint()

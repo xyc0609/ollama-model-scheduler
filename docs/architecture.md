@@ -1,5 +1,23 @@
 # Local service architecture
 
+## Shared scheduler and platform boundaries
+
+Both managers package the same JavaScript modules and derive the application version from `macos/Info.plist`. The model policy, queue, request gateway, configuration validation, caller registry, profiles, adaptive mode and bounded performance history have a single implementation. The Mac adapter supplies Mach memory data, power information and launchd integration. The Windows host supplies physical RAM, hardware snapshots and session state. The shared resource functions never pool shared RAM with VRAM. See the [hardware notes](hardware.md).
+
+The queue has independent waiting, model loading and optional inference deadlines. The inference transport streams bytes with an abort signal. A long gap between chunks has no implicit four-minute limit. Unknown versions and incomplete runtime proofs keep dispatch serial. A qualified backend can attempt two warm requests in separate lanes with matching runner signatures and verified headroom. Failed observation or a wake event invalidates overlap assumptions. A failed initial load may reclaim its own newly observed runner. Existing runners remain protected.
+
+### Windows session
+
+- The WPF manager owns a per-session mutex, tray and user-mode Windows Job. It starts the Node host over inherited standard streams. Messages use request IDs. There is no public administration route. An HKCU Run value starts the tray for sign-in and demand modes. Manual startup removes only the matching value.
+- The host reserves an exclusive IPv4 loopback port. Demand mode accepts a bounded number of connections while one shared startup operation creates a private Ollama backend. The listener PID must match the newly spawned child. The HTTP scheduler receives accepted connections and records them for cleanup when the backend retires. Incoming requests can wake the backend before an associated-app observation.
+- Backend exits trigger bounded exponential retry. If the gateway exits, the manager closes its job and restarts the gateway. Resume notifications refresh the inventory and pressure state. If the tray itself exits unexpectedly the job ends. Reopening the manager or signing in with automatic startup enabled restores supervision. No privileged Windows service is installed.
+- A selected process name can wake the service. Only a registered client key asserts caller identity. Optional preloads require measured headroom, AC, acceptable thermal state, sufficient past use and an eligible associated app. Windows uses an optional existing WMI sensor provider. With no trustworthy thermal reading preloading stays off.
+- A port conflict leaves the existing owner intact. For a recognized same-session Ollama on the default port, the manager can record a digest and the launch form, then wait for the user to exit the original. Restoration verifies a locally resolved executable and checks that the original listener has returned. No arbitrary command or executable path is imported. Custom arguments of a standalone server require manual restoration.
+- The per-user installer stages and smoke-tests the package before stopping the manager. Active work prevents replacement. It retains a rollback directory through the new startup check. Removal checks the ownership marker, refuses unexpected files or links and removes the marker last. User settings, local credentials and model weights are outside the payload.
+- The portable JSON envelope has schema version 1 and a 64 KiB limit. Import validates fields, model IDs, startup associations, priorities and timeouts, checks the reserve against physical RAM and writes a restoration snapshot. Profiles, host observations, application keys, launch paths and the local listening port stay on the destination machine.
+
+### macOS session
+
 The SwiftUI manager talks to the Node gateway over a mode-0600 Unix socket. Inference and Ollama-compatible APIs bind to IPv4 loopback. A single Ollama backend handles model runners. A single managed Ollama service uses the configured backend port. Its safety ceiling is four runners at up to 32 GiB, six at up to 64 GiB and eight above that. The gateway separately applies memory admission and the one-main policy.
 
 ## Scheduling

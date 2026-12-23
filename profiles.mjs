@@ -80,6 +80,8 @@ export function modelProfiles(path) {
         row.lastFailure = observation.at;
       } else if (positive(observation.size)) {
         row.runtime = observation.size;
+        row.vram = Number.isSafeInteger(observation.vram) && observation.vram <= observation.size
+          ? observation.vram : undefined;
         row.highWater = Math.max(observation.size, before.highWater ?? 0);
         if (positive(observation.predicted)) row.errorBytes = observation.size - observation.predicted;
         if (positive(observation.loadMs)) {

@@ -36,10 +36,14 @@ export function adaptivePolicy(clock = Date.now) {
   };
 }
 
-export function schedulingPriority(config, model, operation, batch, client) {
-  const task = model.role === "autocomplete" ? "autocomplete" :
+export function taskKind(model, operation, batch) {
+  return model.role === "autocomplete" ? "autocomplete" :
     operation === "embedding" && batch >= 8 ? "embedding-batch" :
     operation === "generation" ? model.role : operation;
+}
+
+export function schedulingPriority(config, model, operation, batch, client) {
+  const task = taskKind(model, operation, batch);
   const fallback = task === "autocomplete" ? 7 : task === "embedding-batch" ? 1 : 4;
   return (client ? config.appPriorities?.[client] : undefined) ?? config.models[key(model.name)]?.priority ??
     config.taskPriorities?.[task] ?? fallback;

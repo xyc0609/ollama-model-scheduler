@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
+import { launchdOptions, macMemory, platformPower } from "./mac-platform.mjs";
+import { reclaimableRAM, executionDevice } from "./resources.mjs";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -13,14 +13,14 @@ import {
   key as modelKey,
   classify, validate,
   admit, estimateMemory, predictedMemory, safeContextLength, evictionOrder, runnerLimit, idleSeconds, GiB,
-  macMemory, watchMemory, platformPower, defaultLoadTimeoutSeconds,
+  defaultLoadTimeoutSeconds,
   PolicyError as RequestError,
 } from "./policy.mjs";
 import { modelQueue } from "./queue.mjs";
-import { settingsStore, controlServer, activityLog, allocationGuard, trimProcessLog, callerRegistry } from "./control.mjs";
+import { settingsStore, controlServer, activityLog, allocationGuard, callerRegistry } from "./control.mjs";
 import { modelProfiles, profileKey } from "./profiles.mjs";
 import { localAttentionLayout } from "./layouts.mjs";
-import { adaptivePolicy, schedulingPriority } from "./adaptive.mjs";
+import { adaptivePolicy, schedulingPriority, taskKind } from "./adaptive.mjs";
 import { performanceStore, responseMetrics } from "./telemetry.mjs";
 import { pathToFileURL } from "node:url";
 
@@ -511,7 +511,7 @@ export function createScheduler({
         leases.delete(id);
         recent.delete(id);
         signatures.delete(id);
-        if (["memory-pressure", "memory-budget"].includes(reason)) cooledUntil.set(id, clock() + 15_000);
+        if (["memory-pressure", "memory-budget", "graphics-pressure"].includes(reason)) cooledUntil.set(id, clock() + 15_000);
       }
       event("unloaded", { models: [...targets.values()], remaining, requestId, reason });
     } finally {
@@ -570,12 +570,14 @@ export function createScheduler({
     const id = profileKey(model, backend, tokens, job.signature, operation);
     const observed = profiles.get(id);
     return { id, backend, context, operation, defaultContext, parallel: backendConfig.parallel || 1,
-      batch: job.batch, observed: observed?.highWater, samples: observed?.samples };
+      batch: job.batch, observed: observed?.highWater, samples: observed?.samples,
+      observedVRAM: observed?.vram };
   }
 
   function parallelMode() {
     if (store.get().serial) return "manual-serial";
-    if (!supportsParallel(startup.version()) || backendConfig.maxRunners === 1) return "unsupported-backend";
+    if (budget.degraded || ["warning", "critical"].includes(budget.graphics?.pressure)) return "resource-serial";
+    if (!supportsParallel(startup.version(), lastResidents) || backendConfig.maxRunners === 1) return "unsupported-backend";
     if (serialUntil > clock()) return "backend-busy";
     return parallelObserved ? "parallel" : "observing-parallel";
   }
@@ -627,6 +629,8 @@ export function createScheduler({
       const warm = Boolean(!job.stop && verified && !job.media);
       if (!warm && uncertainLoad) return { wait: "load-unconfirmed" };
       if (assignments.size) {
+        // The inventory can change while we wait for /api/ps.
+        if (!supportsParallel(startup.version(), running)) return { wait: "unsupported-backend" };
         if (current && inUse(current))
           return { wait: "lane-busy" };
         if (!warm) {
@@ -651,9 +655,10 @@ export function createScheduler({
           reservation = Math.max(warmHeadroom, estimate.peak - current.size);
           const reserved = [...assignments].reduce((sum, assignment) => sum + assignment.reserved, 0);
           const available = host.available - store.get().reserveGiB * GiB - reserved;
-          if (assignments.size && (host.pressure !== "normal" || host.paging || host.recovering || reservation > available))
+          if (assignments.size && (host.degraded || ["warning", "critical"].includes(host.graphics?.pressure) || host.pressure !== "normal" || host.paging || host.recovering || reservation > available))
             return { wait: "memory-pressure" };
-          if (host.pressure === "critical") throw new RequestError(503, "System memory pressure: critical");
+          if (["unknown", "critical"].includes(host.pressure))
+            throw new RequestError(503, "Insufficient verified memory headroom");
           if (reservation > available && (host.pressure === "normal" || reservation > warmHeadroom))
             throw new RequestError(507, "Insufficient memory for the resident model's runtime budget");
         } else if (host.pressure !== "normal" || host.recovering || host.paging) {
@@ -711,15 +716,18 @@ export function createScheduler({
       const targetCount = after + Number(!current) + Number(reserved > 0);
       const candidates = evictionOrder(entries.filter(entry =>
         entry.row !== current && !entry.protected && !conflicts.includes(entry) && !inUse(entry.row, task)));
+      if (host.graphics?.pressure === "critical" && !job.cpuOnly && !current)
+        throw new RequestError(503, "GPU memory pressure is critical. Wait for resources to recover.");
       if (job.preload) {
-        if (powerReading?.source !== "ac" || !["nominal", "fair"].includes(powerReading.thermal) ||
+        if (host.degraded || ["warning", "critical"].includes(host.graphics?.pressure) ||
+            powerReading?.source !== "ac" || !["nominal", "fair"].includes(powerReading.thermal) ||
             host.available < extra + config.reserveGiB * GiB + reserved + 4 * GiB || targetCount > ceiling)
           throw new RequestError(507, "Preload budget is unavailable");
         return current;
       }
       // Plan before evicting. Ollama still makes its own allocations, so read
       // actual memory again after each confirmed release before dispatch.
-      let capacity = host.available + conflicts.reduce((n, entry) => n + (entry.row.size ?? 0), 0);
+      let capacity = host.available + conflicts.reduce((n, entry) => n + reclaimableRAM(host, entry.row), 0);
       let count = targetCount;
       let required = 0;
       while (true) {
@@ -730,7 +738,7 @@ export function createScheduler({
         } catch (error) {
           if (error.status !== 507 || required >= candidates.length) throw error;
         }
-        capacity += candidates[required++].row.size ?? 0;
+        capacity += reclaimableRAM(host, candidates[required++].row);
         count--;
       }
       await unload(conflicts.map(entry => entry.name), signal, requestId, "main-switch", task);
@@ -969,6 +977,7 @@ export function createScheduler({
       if (!stop && !cfg.groups[model.group]) throw new RequestError(409, "Model group is disabled");
 
       const operation = workload(route);
+      timings.kind = taskKind(model, operation, Array.isArray(body.input) ? body.input.length : 0);
       const requestedContext = Number(body.options?.num_ctx ?? 0);
       const batch = Number(body.options?.num_batch ?? 0);
       if (!Number.isSafeInteger(requestedContext) || requestedContext < 0 ||
@@ -984,7 +993,7 @@ export function createScheduler({
           message?.images?.length || Array.isArray(message?.content))) ||
         Array.isArray(body.input) && (body.input.length > 8 || charged > 512 * 1024));
       const fields = { currentModel: model, requestId, lane, operation, requestedContext, batch, signature,
-        hasLaunchOptions, media, stop, localOperation, preload };
+        hasLaunchOptions, media, stop, localOperation, preload, cpuOnly: body.options?.num_gpu === 0 };
       const priority = preload ? -10 : schedulingPriority(cfg, model, operation,
         Array.isArray(body.input) ? body.input.length : 0, client);
       await queue.submit(modelKey(model.name), priority, cfg.queueTimeoutSeconds * 1000, signal, async ({ task }) => {
@@ -1153,7 +1162,7 @@ export function createScheduler({
               timings.inferenceMs = performance.now() - inferenceBegan;
           }
           profiles.record(failed ? options.id : id, model, options.backend, {
-            at: clock(), failed, size: actual?.size, context: observedContext, loadMs: task.loadMs, predicted,
+            at: clock(), failed, size: actual?.size, vram: actual?.size_vram, context: observedContext, loadMs: task.loadMs, predicted,
             task: !localOperation, client, preload,
             hostDelta: Number.isFinite(task.hostPeak - task.hostBefore) ? Math.max(0, task.hostPeak - task.hostBefore) : undefined,
           });
@@ -1226,7 +1235,7 @@ export function createScheduler({
           const id = modelKey(nameOf(row));
           const lease = leases.get(id);
           const info = kinds.get(id);
-          return { ...row, role: info?.role ?? "llm", priority: info?.priority ?? 4,
+          return { ...row, device: executionDevice(row), role: info?.role ?? "llm", priority: info?.priority ?? 4,
             preferred: info?.protected ?? false, residentSince: lease?.since,
             idleSince: lease?.lastUsed, residency: info?.residency,
           };
@@ -1302,10 +1311,10 @@ export function createScheduler({
       return { cleared: true };
     },
     "GET /defaults": async () => defaults(),
-    "POST /performance": async ({ model = "", hours = 24 }) => {
+    "POST /performance": async ({ model = "", hours = 24, kind = "" }) => {
       if (typeof model !== "string" || model.length > 256 || ![1, 24, 168].includes(hours))
         throw new RequestError(400, "Invalid performance filter");
-      return metrics.query(model, hours * 60 * 60_000);
+      return metrics.query(model, hours * 60 * 60_000, kind);
     },
     "POST /resources": async ({ action }) => {
       if (draining || closed) throw new RequestError(409, "Service is preparing to stop");
@@ -1405,7 +1414,14 @@ export function createScheduler({
           preferred: ["prefer", "always"].includes(info.residency), lastUsed: leases.get(modelKey(nameOf(row)))?.lastUsed ?? 0 }];
       })).slice(0, 2).map(entry => entry.name),
     };
-    return { forecast, recommendation, profile: latest ? {
+    const contexts = [4096, 8192, 32768, 65536, 131072, 262144].flatMap(context => {
+      if (model.contextLength && context > model.contextLength) return [];
+      try {
+        const estimate = predictedMemory(model, { context, parallel: backendConfig.parallel || 1 });
+        return [{ ...estimate, fits: normal && estimate.peak <= headroom }];
+      } catch { return []; }
+    });
+    return { forecast, recommendation, contexts, profile: latest ? {
       loadMs: latest.loadMs, lastUsed: latest.lastUsed, context: latest.context,
       hostDelta: latest.hostDelta, failures: latest.failures, errorBytes: latest.errorBytes,
     } : undefined };
@@ -1603,6 +1619,17 @@ export function createScheduler({
           undefined, undefined, "idle-timeout");
         if (expired.length) host = await readBudget(true);
         if (host.pressure === "unknown") return;
+        if (host.pressure === "normal" && ["warning", "critical"].includes(host.graphics?.pressure)) {
+          // Release one idle GPU runner per fresh sample. A busy card does
+          // not justify releasing CPU runners or an unrelated protected pin.
+          const affected = available.filter(entry => entry.row.size_vram > 0 &&
+            !expired.includes(entry) && (!entry.protected || host.graphics.pressure === "critical"));
+          if (affected.length && now >= pressureReleaseAt) {
+            await unload([evictionOrder(affected)[0].name], undefined, undefined, "graphics-pressure");
+            pressureReleaseAt = now + 15000;
+          }
+          return;
+        }
         if (host.pressure !== "normal" || host.paging || host.available < cfg.reserveGiB * GiB) {
           const candidates = evictionOrder(available.filter(entry => !expired.includes(entry)));
           for (const entry of candidates) {
@@ -1661,6 +1688,7 @@ export function createScheduler({
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  if (process.platform === "win32") throw new Error("Start the Windows manager to run its supervised gateway");
   const port = Number(process.env.RESIDENCY_PORT ?? 11434);
   const backend = Number(process.env.RESIDENCY_BACKEND_PORT ?? 11435);
   if (!Number.isInteger(port) || !Number.isInteger(backend) || port === backend)
@@ -1668,13 +1696,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const dir =
     process.env.RESIDENCY_HOME ??
     join(homedir(), "Library/Application Support/Ollama Residency Scheduler");
-  const backendJob = process.env.RESIDENCY_OWN_BACKEND;
-  const backendID = process.env.RESIDENCY_BACKEND_JOB ?? backendJob;
   const store = settingsStore(dir, process.env.RESIDENCY_AUTOCOMPLETE ?? defaults().autocomplete);
   const journal = activityLog(dir);
   const backendConfig = JSON.parse(process.env.RESIDENCY_BACKEND_CONFIG ?? "{}");
-  const label = process.env.RESIDENCY_SERVICE_LABEL;
-  let nextLogCheck = 0;
   const server = createScheduler({
     journal,
     backendConfig,
@@ -1682,29 +1706,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     loadGuard: allocationGuard(dir),
     callers: callerRegistry(dir),
     metricsPath: join(dir, "performance.json"),
-    maintainLogs: label && /^org\.ollama-residency\.manager(?:\.test-[a-z0-9-]+)?$/.test(label) ? () => {
-      if (Date.now() < nextLogCheck) return;
-      nextLogCheck = Date.now() + 60_000;
-      for (const job of ["gateway", "backend", "workspace"]) trimProcessLog(join(dir, label + "." + job + ".log"));
-    } : undefined,
-    backendProcess: backendID ? () => new Promise(resolve => {
-      execFile("/bin/launchctl", ["print", backendID], { timeout: 1500 }, (error, output) => {
-        resolve(error ? undefined : /^\s*pid = (\d+)$/m.exec(output)?.[1]);
-      });
-    }) : undefined,
-    subscribeMemory: watchMemory,
-    wakeBackend: backendJob ? () => execFile("/bin/launchctl", ["kickstart", backendJob], () => {}) : undefined,
-    demandState: process.env.RESIDENCY_STARTUP === "demand" ? () => {
-      try {
-        const state = JSON.parse(readFileSync(join(dir, "workspace.json"), "utf8"));
-        process.kill(state.pid, 0);
-        return state;
-      } catch { return undefined; } // Keep serving if the observer is unavailable.
-    } : undefined,
-    onIdle: () => {
+    ...launchdOptions(dir, () => {
       server.close(() => process.exit(0));
       server.closeIdleConnections();
-    },
+    }),
     log: (line) => journal.write(line),
     upstream: `http://127.0.0.1:${backend}`,
     store,

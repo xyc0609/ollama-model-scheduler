@@ -14,7 +14,7 @@ import {
   constants,
 } from "node:fs";
 import { defaults, migrateSettings, runnerLimit } from "./policy.mjs";
-import { settingsStore, rotatePrivateBackups } from "./control.mjs";
+import { settingsStore, rotatePrivateBackups, configEnvelope, validateEnvelope } from "./control.mjs";
 import { performanceStore } from "./telemetry.mjs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
@@ -32,7 +32,7 @@ const agents = join(homedir(), "Library/LaunchAgents");
 const label = "org.ollama-residency.manager" + (test ? "." + test : "");
 const domain = "gui/" + process.getuid();
 const statePath = join(root, "installation.json");
-const serviceVersion = 7;
+const serviceVersion = 8;
 const legacy = "com.xyc.ollama-residency.";
 const ollamaApp = "/Applications/Ollama.app",
   ollama = ollamaApp + "/Contents/Resources/ollama";
@@ -49,21 +49,8 @@ const drain = () => {
 };
 const modes = ["login", "demand", "manual"];
 function choice(mode, ids) {
-  if (!modes.includes(mode) || !Array.isArray(ids) || ids.length > 100 ||
-      ids.some(id => typeof id !== "string" || !/^[a-zA-Z0-9.-]{1,240}$/.test(id)))
-    throw Error("Invalid startup settings");
-  return { mode, apps: [...new Set(ids)] };
-}
-function configEnvelope(settings, apps) {
-  return { schema: 1, settings, associatedApps: choice("demand", apps).apps };
-}
-function validateEnvelope(input) {
-  if (Buffer.byteLength(input) > 65536) throw Error("Configuration file exceeds 64 KiB");
-  const value = JSON.parse(input);
-  if (!value || value.schema !== 1 || Object.keys(value).some(key =>
-    !["schema", "settings", "associatedApps"].includes(key)))
-    throw Error("Unsupported configuration file");
-  return configEnvelope(migrateSettings(value.settings), value.associatedApps);
+  if (!modes.includes(mode)) throw Error("Invalid startup settings");
+  return { mode, apps: configEnvelope({}, ids).associatedApps };
 }
 function readConfigInput() {
   const input = Buffer.alloc(65537);
@@ -284,7 +271,7 @@ async function install(p, b, startup = choice("login", []), startManual = true, 
   mkdirSync(backup, { recursive: true, mode: 0o700 });
   const runtime = join(backup, "runtime");
   mkdirSync(runtime, { mode: 0o700 });
-  for (const f of ["scheduler.mjs", "policy.mjs", "queue.mjs", "control.mjs", "profiles.mjs", "layouts.mjs", "adaptive.mjs", "telemetry.mjs"])
+  for (const f of ["scheduler.mjs", "policy.mjs", "queue.mjs", "control.mjs", "profiles.mjs", "layouts.mjs", "adaptive.mjs", "telemetry.mjs", "resources.mjs", "mac-platform.mjs"])
     copyFileSync(join(src, f), join(runtime, f), constants.COPYFILE_EXCL);
   if (existsSync(join(src, "memory-monitor.node")))
     copyFileSync(join(src, "memory-monitor.node"), join(runtime, "memory-monitor.node"), constants.COPYFILE_EXCL);
@@ -634,7 +621,7 @@ async function main() {
     const hours = Number(p);
     const model = b ?? "";
     if (![1, 24, 168].includes(hours) || model.length > 256) throw Error("Invalid performance filter");
-    console.log(JSON.stringify(performanceStore(join(root, "performance.json")).query(model, hours * 3_600_000)));
+    console.log(JSON.stringify(performanceStore(join(root, "performance.json")).query(model, hours * 3_600_000, process.argv[5] ?? "")));
     return;
   }
   mkdirSync(root, { mode: 0o700, recursive: true });

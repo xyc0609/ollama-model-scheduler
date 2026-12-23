@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.0-rc.1
+
+- Share the local scheduler, API gateway, priorities, memory forecasts, portable settings and performance history across macOS and Windows.
+- Add a Windows WPF manager with tray controls, per-user setup, on-demand activation, supervised Ollama processes and cooperative handover. Retain the native SwiftUI and launchd paths on macOS.
+- Separate physical RAM, dedicated VRAM and shared GPU memory. Include execution placement, device-aware history, task filters and estimates at multiple context lengths.
+- Protect long inference from implicit transport timeouts. Restrict warm concurrency to qualified backends with measured evidence. Reclaim a failed cold runner without unloading an existing one.
+- Validate candidate artifacts independently on each platform and collect them in one workflow. Release drafts require an explicit tagged invocation.
+- Qualification remains open for native Windows x64, vendor GPUs, physical suspend/resume and distributor signing. See [validation](docs/validation.md#300-rc1).
+
 ## 2.3.0
 
 - Add Adaptive mode with measured memory and power inputs, hysteresis and model-use history.

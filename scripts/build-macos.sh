@@ -35,7 +35,7 @@ if [[ -f "$node_headers/node_api.h" ]]; then
 else
   echo "Node-API headers unavailable. The gateway will use adaptive memory sampling."
 fi
-cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs profiles.mjs layouts.mjs adaptive.mjs telemetry.mjs LICENSE "$app/Contents/Resources/"
+cp service.mjs scheduler.mjs policy.mjs queue.mjs control.mjs profiles.mjs layouts.mjs adaptive.mjs telemetry.mjs resources.mjs mac-platform.mjs LICENSE "$app/Contents/Resources/"
 cp macos/AppIcon.icns "$app/Contents/Resources/"
 cp macos/Info.plist "$app/Contents/Info.plist"
 xattr -cr "$app"

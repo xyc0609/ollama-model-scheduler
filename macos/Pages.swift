@@ -333,6 +333,14 @@ struct Models: View {
         LabeledContent(en ? "Estimated runtime memory" : "预计运行内存",
           value: model.forecast.map { gigabytes($0.runtime, locale: locale) } ?? (en ? "Unknown" : "未知"))
         LabeledContent(en ? "Running context" : "运行上下文", value: resident?.context_length.map(String.init) ?? "—")
+        if let contexts = model.contexts, !contexts.isEmpty {
+          DisclosureGroup(en ? "Context estimates" : "不同上下文的内存估算") {
+            ForEach(contexts, id: \.context) { entry in
+              LabeledContent("\(entry.context) tokens",
+                value: gigabytes(entry.runtime, locale: locale) + (en ? " · Peak " : " · 峰值 ") + gigabytes(entry.peak, locale: locale))
+            }
+          }
+        }
         if let recommendation = model.recommendation {
           LabeledContent(en ? "Suggested safe context" : "建议安全上下文",
             value: recommendation.context == 0 ? (en ? "Unavailable at current pressure" : "当前内存状态不适合加载") :

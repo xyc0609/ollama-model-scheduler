@@ -112,6 +112,7 @@ struct Model: Decodable, Identifiable {
   var bytes: Double
   var residency: String?
   var forecast: Forecast?
+  var contexts: [Forecast]?
   var recommendation: ContextRecommendation?
   var profile: ModelProfile?
   var id: String { name }
@@ -316,7 +317,7 @@ func helpFor(_ message: String, _ en: Bool) -> String {
     installed = FileManager.default.fileExists(
       atPath: Tool.root.appendingPathComponent("installation.json").path)
     let installation = saved("installation.json", Installation.self)
-    legacyService = installed && (installation?.version ?? 0) < 7
+    legacyService = installed && (installation?.version ?? 0) < 8
     displayMemory = DisplayMemory.read()
     startup = installation?.startup
       ?? (installed ? Startup(mode: "login") : saved("startup.json", Startup.self) ?? Startup())

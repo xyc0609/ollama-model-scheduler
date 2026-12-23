@@ -15,16 +15,38 @@ import {
   constants,
   readdirSync, rmSync, openSync, fstatSync, readSync, ftruncateSync, writeSync, closeSync,
 } from "node:fs";
+import { totalmem } from "node:os";
+import { deviceReserve } from "./resources.mjs";
 import { dirname, join } from "node:path";
 import { connect } from "node:net";
 import { defaults, validate, migrateSettings, validBundleID, PolicyError } from "./policy.mjs";
 
-export function settingsStore(dir, autocomplete = defaults().autocomplete) {
+export function configEnvelope(settings, apps) {
+  if (!Array.isArray(apps) || apps.length > 100 ||
+      apps.some(id => !validBundleID(id) && (typeof id !== "string" || !/^[a-zA-Z0-9.-]{1,240}$/.test(id))))
+    throw new PolicyError(400, "Invalid application list");
+  return { schema: 1, settings, associatedApps: [...new Set(apps)] };
+}
+
+export function validateEnvelope(input, total = totalmem()) {
+  if (Buffer.byteLength(input) > 65536) throw new PolicyError(413, "Configuration exceeds 64 KiB");
+  const value = JSON.parse(input);
+  if (!value || value.schema !== 1 || !value.settings || Object.keys(value).some(key =>
+    !["schema", "settings", "associatedApps"].includes(key)))
+    throw new PolicyError(400, "Unsupported configuration file");
+  const settings = migrateSettings(value.settings);
+  // Only portable policy is imported. Profiles, secrets and local hardware
+  // readings never cross machines. Keep custom reserves within physical RAM.
+  if (settings.reserveGiB * 1024 ** 3 >= total * 0.5) settings.reserveGiB = deviceReserve(total);
+  return configEnvelope(settings, value.associatedApps);
+}
+
+export function settingsStore(dir, autocomplete = defaults().autocomplete, initial = defaults()) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, "settings.json");
   let config = existsSync(path)
     ? migrateSettings(JSON.parse(readFileSync(path, "utf8")))
-    : validate({ ...defaults(), autocomplete });
+    : validate({ ...initial, autocomplete });
   const store = {
     get: () => config,
     save(value) {

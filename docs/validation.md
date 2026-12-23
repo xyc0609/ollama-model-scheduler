@@ -1,4 +1,72 @@
-# Apple Silicon validation
+# Cross-platform validation
+
+## 3.0.0-rc.1
+
+Local verification on 2026-12-22 and 2026-12-23. This is a candidate. The installed macOS 2.3.0 build 13 and its disk image remain in place. No tag, public release or unattended production upgrade was made.
+
+### Automated checks
+
+Both Apple Silicon (Node 26.13.1) and the Windows 11 ARM64 guest (Node 22.24.0) passed all 44 tests, with zero skipped. Both ran the same Node suite. These are controlled tests, including local HTTP fixtures. They exercise single-main switching, warm overlap and serial fallback, queue aging, cancellation, cold allocation barriers, load timeouts, failed-load cleanup, inherited runner protection, timers, memory guards, configuration backup rotation, pressure recovery, wake notification handling and API compatibility. The new tests include stale GPU data, UMA, partial multi-card readings, VRAM exhaustion, port-conflict rollback, paused backend recovery and simultaneous on-demand connections.
+
+```sh
+node --test --test-timeout=30000 scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+```
+
+GitHub Actions configuration was parsed locally. The hosted workflows have not run for this branch. CI builds each OS separately, checks the three artifact names against the common source version and calculates SHA-256 hashes. Only a manual request on a matching tag can prepare a draft.
+
+### Apple Silicon live tests
+
+M4 Max with 128 GiB unified memory, Ollama 0.40.22. The comparison used isolated loopback ports, the same model files and separate profiles. Each median below has five warm observations. First-token timing measures the first content or thinking field in a real stream. Embedding timing covers the whole request.
+
+| Path | Main first token | Completion first token | BGE-M3 response | Both helpers finished before main stream ended |
+|---|---:|---:|---:|---:|
+| Native Ollama | 50.50 ms | 12.33 ms | 8.06 ms | 3/3 |
+| 2.3.0 | 47.34 ms | 14.82 ms | 9.88 ms | 3/3 |
+| 3.0.0-rc.1 | 47.64 ms | 14.39 ms | 9.53 ms | 3/3 |
+
+The single switch to Muse Glimmer took 7520.04, 3458.87 and 3405.31 ms to first output in that order. Cache state and run order were uncontrolled. These small samples cannot demonstrate a general speed advantage. Four idle samples averaged 95.5 MiB RSS for the baseline gateway and 94.1 MiB for the candidate. Each averaged 0.125% CPU over that short interval.
+
+- Qwen4, Qwen2.5-Coder and BGE-M3 coexisted. Both helpers remained resident across the main switch. The native reference explicitly released its prior main before switching.
+- Qwen3-Coder-Next 80B ran with a requested and reported context of 262,144 tokens. The prompt was short and the response generated two tokens. This checks context allocation and inference. A fully populated 262,144-token input remains untested. Ollama reported 59.53 GB for the runner. The forecast was 62.40 GB, about 4.82% above the runner value. The predicted peak of 66.15 GB was not measured.
+- Real models and macOS memory readings were used with a controlled high reserve and injected warning and critical pressure levels. An active stream survived. The eviction order was BGE, idle main, then protected completion. Recovery restored completion. No physical out-of-memory event or forced machine sleep was attempted.
+- An isolated launchd profile validated a failed upgrade with rollback, then a 2.3.0 to candidate upgrade with identical saved settings, the same backend PID and a resident BGE runner. Separate gateway and backend exits recovered. A subsequent embedding had 1,024 dimensions. The final package repeated the lifecycle check, including configuration transfer, caller-key privacy, pause, release, resume, manual start and stop and on-demand exit after 60.45 seconds. The test found no change to the daily service files.
+- With the final packaged gateway, an isolated OpenCode CLI run returned a two-character response. A temporary workspace in the installed AnythingLLM backend returned a 19-character reply. VS Code with Continue returned HTTP 200 and six generated characters on the wire. No inline acceptance was observed. Ollama CLI inventory matched both resident runners. The desktop chat windows of OpenCode and AnythingLLM were outside this test.
+- On 2026-12-23, the packaged SwiftUI manager ran against a separate local profile and a real BGE-M3 request. Window captures were reviewed for Home in Chinese light mode, Models in English dark mode, Settings in Chinese dark mode and Activity in English light mode. Home and Models agreed on one 0.7 GB resident embedding runner. Models distinguished the 1.2 GB file from its running allocation. Activity showed a completed request. The test exercised the four initial views, without exhaustive interaction or animation checks.
+
+The latency comparison and pressure test preceded final platform qualification and packaging adjustments. The final package ran the client and lifecycle checks. The table is a candidate development measurement, not a second full benchmark of the final checksum.
+
+### Windows 11 ARM64 guest
+
+The Parallels guest reported four CPU cores, 34.4 GB of physical memory and a virtual WDDM display adapter with zero dedicated VRAM. Native .NET Framework 4.8.1, a private Node 22.24.0 runtime and the verified Windows ARM64 Ollama 0.40.25 distribution were used. No global PATH or driver changes were needed.
+
+- The installed gateway served native and OpenAI-compatible BGE requests, each returning 1,024 dimensions. Qwen2.5-Coder 7B and BGE-M3 remained CPU-resident at 5,069,917,388 and 1,244,166,879 bytes, respectively. Ollama CLI confirmed both models. Pause returned 503, resume succeeded and release with no pin left an empty inventory.
+- Without a fresh hardware sample the gateway used serial dispatch. With measured readings and two eligible CPU runners, one 24-token generation ended at 1,613 ms. An embedding sent 100 ms into that run ended at 133 ms from the common start. The gateway recorded overlapping work. This was one functional test, with no Windows native speed comparison.
+- Setup verified the installed program and supported an upgrade while the tray was open. The tray exited, the test appearance file retained its hash and the previous directory was removed. The final package exercised WPF layout for four pages in both languages and both themes at 740 × 510 and 1150 × 870, with a real resident BGE runner. These were programmatic, offscreen layout checks. Physical display scaling and interactive usability need review.
+- On the final package, terminating only the test Ollama child led to a replacement PID and a successful version probe. Terminating only the owned gateway did the same. Tray exit released the isolated port. Identifying and restoring a disposable standalone Ollama listener on port 11434 returned version 0.40.25. The official desktop tray, custom CLI flags, actual logon and physical sleep remain unqualified.
+- Uninstall removed the app, Start menu shortcut, uninstall registration and temporary uninstaller. The test configuration was byte-identical and was removed separately with the isolated fixtures. An early diagnostic build left one locked executable in the guest temporary folder after a failed console-encoding probe. The probe now uses an explicit output stream. The installer now deletes markers last and retries locked files. The original zero-thread process record remained at the last check. No system restart or unrelated process termination was performed.
+- The Windows x64 package compiled and its architecture check refused installation on ARM64. Native x64, physical ARM64, Windows 10, vendor GPUs, real VRAM pressure, multi-GPU placement and optional sensor readings remain open. See the [hardware matrix](hardware.md).
+
+### Repeatable integration checks
+
+Build to a separate directory and specify both macOS package paths with `ORS_BASELINE` and `ORS_CANDIDATE`. The following tests require local models. Inspect the selected tags before running. Use a test system with sufficient measured headroom.
+
+```sh
+python3 tests/upgrade-live.py
+ORS_SAMPLES=5 ORS_LIVE_LONG=1 python3 tests/intelligent-live.py
+ORS_MAIN=qwen4:35b-a3b-nvfp4 ORS_COMPLETION=qwen2.5-coder:7b-base ORS_EMBEDDING=bge-m3:latest node tests/pressure-live.mjs
+```
+
+On a disposable Windows account, make Node and Ollama available on PATH and set `OLLAMA_MODELS` to a private directory with BGE-M3 and Qwen2.5-Coder 7B Base. Build with `node scripts/build-windows.mjs arm64 --verify` or use x64 on a matching OS. Run `tests/windows-install.ps1 -Installer <path> -DisposableAccount` only on a clean test profile. The script consolidates the individual install, layout, live-request, upgrade and uninstall checks used in the VM. Its PowerShell syntax was checked separately. A combined run of the new wrapper remains outstanding.
+
+### Distribution
+
+The Mac image passed hdiutil verification and the staged app passed local code-signature checks. The Mac binary is ad-hoc signed without Apple notarization. Windows packages are unsigned. Hashes below identify this local build only.
+
+| Artifact | SHA-256 |
+|---|---|
+| macOS ARM64 DMG | `a555f153660c24be89e2dd65aee4e59d8c6dd6649c667d42021001d6b9c54202` |
+| Windows ARM64 setup | `ae3198b3fc88cdfca092a60ab207aa750cc7a693746cdd68dd1693683e942145` |
+| Windows x64 setup | `98160602ecd8ea573716e87abad0578c539ad3c2dc2d4e67a7cf90aa74c30e1d` |
 
 ## 2.3.0 verification
 

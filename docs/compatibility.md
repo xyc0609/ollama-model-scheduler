@@ -1,5 +1,13 @@
 # API and client compatibility
 
+## 3.0.0-rc.1
+
+On macOS, the local OpenCode CLI completed a Qwen4 turn through the OpenAI-compatible route. An isolated AnythingLLM bundled backend returned a chat reply. The installed Continue extension made a successful generation request from a VS Code extension test host. The editor acceptance step was unobserved. Ollama CLI listed the same two runners as the backend. On Windows 11 ARM64, the Ollama CLI, generation, native embeddings and OpenAI-compatible embeddings were exercised with real local models. Windows desktop client UIs remain untested. [See measurements](validation.md#300-rc1).
+
+Both platforms default to IPv4 loopback at `127.0.0.1:11434`. The OpenAI base URL ends in `/v1`. A Windows user who chooses another port must update each client. Client-supplied context, inference parameters and model selection are preserved. The scheduler manages model lifetime using Ollama keep-alive and explicit unload requests.
+
+## Earlier evidence
+
 The 2.3.0 verification used native chat, native generation, native embeddings and OpenAI-compatible embeddings on Ollama 0.40.22. Three concurrent batches completed BGE and code completion before the main stream ended. The Qwen3-Coder-Next test retained the explicit 262,144-token context. Application priority applies only to a client that supplies a registered local caller key. The gateway preserves ordinary client authorization headers and uses model or task priority when no registration matches. [2.3.0 evidence](validation.md#230-verification)
 
 The table below records 0.x client qualification. See the [2.0.1 verification](validation.md#201-verification) for current checks.
