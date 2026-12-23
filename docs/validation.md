@@ -2,7 +2,7 @@
 
 ## 3.0.0-rc.1
 
-Local verification on 2026-12-22 and 2026-12-23. This is a candidate. The installed macOS 2.3.0 build 13 and its disk image remain in place. No tag, public release or unattended production upgrade was made.
+Local verification on 2026-12-22 and 2026-12-23 covered the cross-platform release candidate. The installed macOS 2.3.0 build 13 and its disk image remained in place throughout testing.
 
 ### Automated checks
 
@@ -12,7 +12,9 @@ Both Apple Silicon (Node 26.13.1) and the Windows 11 ARM64 guest (Node 22.24.0) 
 node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
 ```
 
-GitHub Actions configuration was parsed locally. The hosted workflows have not run for this branch. CI builds each OS separately, checks the three artifact names against the common source version and calculates SHA-256 hashes. Only a manual request on a matching tag can prepare a draft.
+After the source tree moved under `src/`, all 44 tests passed again on macOS. A separate macOS build passed signature and disk image verification. The runtime and platform source files matched the tested candidate byte for byte.
+
+[GitHub Actions](https://github.com/xyc0609/ollama-model-scheduler/actions/workflows/check.yml) builds each OS separately, checks the three artifact names against the common source version and calculates SHA-256 hashes. The workflow prepares a draft only on a manual request for a matching tag.
 
 ### Apple Silicon live tests
 
@@ -60,7 +62,7 @@ On a disposable Windows account, make Node and Ollama available on PATH and set 
 
 ### Distribution
 
-The Mac image passed hdiutil verification and the staged app passed local code-signature checks. The Mac binary is ad-hoc signed without Apple notarization. Windows packages are unsigned. Hashes below identify this local build only.
+The Mac image passed hdiutil verification and the staged app passed local code-signature checks. The Mac binary is ad-hoc signed without Apple notarization. Windows packages are unsigned. The hashes below identify the tested [candidate packages](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1). Separate builds can have different hashes.
 
 | Artifact | SHA-256 |
 |---|---|

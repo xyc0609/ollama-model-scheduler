@@ -1,12 +1,16 @@
-# Ollama Residency Scheduler 3.0.0-rc.1
+# Ollama Residency Scheduler
 
 [简体中文](README.zh-CN.md)
 
-Share local models between desktop tools with native macOS and Windows controls. Choose how long AI stays ready and when the service starts. Existing Ollama and OpenAI-compatible clients can keep using their current local address.
+Share local models across desktop apps. Manage memory, model residency and startup from a native macOS or Windows interface. Existing Ollama and OpenAI-compatible clients can keep their local address.
 
-[Download the latest public Apple Silicon release](https://github.com/xyc0609/ollama-model-scheduler/releases/latest)
+**Download 3.0.0-rc.1 · Pre-release** &nbsp; [Release notes](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1) · [SHA-256](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/SHA256SUMS)
 
-**Cross-platform release candidate.** 2.3.0 remains the stable release. This build has been tested on Apple Silicon and with CPU inference in a Windows 11 ARM64 Parallels VM. The x64 installer awaits a native x64 test. Check the [hardware matrix](docs/hardware.md) and [test report](docs/validation.md#300-rc1) before installing.
+[![Download macOS for Apple Silicon (DMG)](docs/assets/download-macos.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-arm64.dmg) [![Download Windows x64 (EXE)](docs/assets/download-windows-x64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-x64-setup.exe) [![Download Windows ARM64 (EXE)](docs/assets/download-windows-arm64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-arm64-setup.exe)
+
+**Stable release** · [Download macOS 2.3.0 for Apple Silicon](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v2.3.0/Ollama-Residency-Scheduler-2.3.0-arm64.dmg)
+
+The candidate was tested on Apple Silicon and with CPU inference in a Windows 11 ARM64 VM. Native Windows x64 and dedicated GPUs still need testing. The Mac app is ad-hoc signed without notarization. Windows installers are unsigned. See [hardware support](docs/hardware.md) and [test results](docs/validation.md#300-rc1).
 
 ## Windows setup
 
@@ -50,7 +54,7 @@ Choose **Start at login** for a background service without a window, **Start man
 
 The default proxy and backend ports are **11434** and **11435**, both on IPv4 loopback. The installer recognizes a supported existing gateway or official Ollama app and checks ownership before handover. A port held by another service produces an error. Settings → Advanced → **Disable and restore original Ollama** requests confirmation and restores the recorded previous setup. **Release memory** keeps the model files on disk.
 
-The local arm64 build uses an ad-hoc signature. Apple Developer ID signing and notarization require a distribution identity. Follow macOS first-open prompts. Public downloads, when available, are listed on the repository’s [Releases page](https://github.com/xyc0609/ollama-model-scheduler/releases).
+Follow macOS first-open prompts. Previous versions are available on [GitHub Releases](https://github.com/xyc0609/ollama-model-scheduler/releases).
 
 Settings includes a read-only service diagnosis with a redacted JSON export. **Check for updates** reads GitHub Releases from the app and opens the public download page. Optional stable-release reminders run when the manager is in the foreground. Scheduling works offline.
 

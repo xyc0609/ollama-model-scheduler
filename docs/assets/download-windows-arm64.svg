@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="175" height="38" viewBox="0 0 175 38" role="img" aria-label="Download Windows ARM64">
+  <rect x=".5" y=".5" width="174" height="37" rx="8" fill="#075EB5" stroke="#3482D0"/>
+  <path d="M21 11v11m-4.5-4.5L21 22l4.5-4.5M13.5 23v3.5h15V23" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="white" font-family="Arial, Helvetica, sans-serif" font-weight="bold">
+    <text x="38" y="24" font-size="14">Windows</text>
+    <text x="115" y="23.5" font-size="12" fill-opacity=".93">ARM64</text>
+  </g>
+  <path d="M107 12v14" stroke="white" stroke-opacity=".35"/>
+</svg>

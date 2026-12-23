@@ -1,12 +1,16 @@
-# Ollama Residency Scheduler 3.0.0-rc.1
+# Ollama Residency Scheduler
 
 [English](README.md)
 
-让本机的 AI 助手、代码补全和向量检索共用一套模型服务。可以自行选择 AI 保持就绪的时间，以及什么时候启动服务。沿用原有本机地址的客户端可以继续使用。
+让 AI 助手、代码补全和向量检索共用本机模型。在 macOS 或 Windows 原生界面中管理内存、模型驻留和服务启动方式。Ollama 和 OpenAI 兼容客户端可沿用原有本机地址。
 
-[下载最新公开发行的 Apple 芯片版安装包](https://github.com/xyc0609/ollama-model-scheduler/releases/latest)
+**下载 3.0.0-rc.1 · 预发布版** &nbsp; [版本说明](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1) · [SHA-256 校验值](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/SHA256SUMS)
 
-**跨平台候选版**。正式版仍为 2.3.0。Mac 已做真机回归，Windows 11 ARM64 已在 Parallels 中用 CPU 实测。x64 安装包已编译，尚需 x64 真机验收。请先查阅[硬件矩阵](docs/hardware.md)和[候选版测试记录](docs/validation.md#300-rc1)。
+[![下载 macOS Apple 芯片版（DMG）](docs/assets/download-macos.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-arm64.dmg) [![下载 Windows x64 版（EXE）](docs/assets/download-windows-x64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-x64-setup.exe) [![下载 Windows ARM64 版（EXE）](docs/assets/download-windows-arm64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-arm64-setup.exe)
+
+**稳定版** · [下载 macOS 2.3.0（Apple 芯片）](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v2.3.0/Ollama-Residency-Scheduler-2.3.0-arm64.dmg)
+
+候选版已在 Apple 芯片 Mac 真机和 Windows 11 ARM64 虚拟机上测试。Windows 测试使用 CPU，x64 真机和独立显卡仍待验证。Mac 应用使用临时签名，未经 Apple 公证。Windows 安装包未签名。详见[硬件兼容性](docs/hardware.md)和[测试记录](docs/validation.md#300-rc1)。
 
 ## Windows 安装与使用
 
@@ -50,7 +54,7 @@
 
 默认代理端口为 **11434**，后端端口为 **11435**，仅监听本机 IPv4 回环地址。安装时检查已有服务归属，遇到未知端口占用会提示。设置的“高级设置”可以检查端口和分类限制。“停用并恢复原 Ollama 服务”会先要求确认，再恢复安装时记录的服务。“释放内存”保留磁盘上的模型文件。
 
-本机 arm64 构建使用 ad-hoc 签名。Developer ID 签名和 Apple 公证需要发行身份。首次打开按 macOS 正常提示操作。已公开的安装包可在 [GitHub Releases](https://github.com/xyc0609/ollama-model-scheduler/releases) 查看。
+首次打开时请按 macOS 提示操作。历史版本可在 [GitHub Releases](https://github.com/xyc0609/ollama-model-scheduler/releases) 查看。
 
 设置中可运行只读服务诊断并导出脱敏 JSON。版本检查在 App 中读取 GitHub Releases，可查看正式版、预发布版和更新日志，再打开下载页。可选的正式版提醒仅在窗口处于前台时检查。调度可完全离线运行。
 
