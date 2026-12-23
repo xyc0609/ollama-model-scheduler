@@ -1,80 +1,138 @@
-# Ollama Residency Scheduler
+<p align="center">
+  <img src="docs/assets/app-icon.png" width="104" height="104" alt="">
+</p>
 
-[简体中文](README.zh-CN.md)
+<h1 align="center">Ollama Residency Scheduler</h1>
 
-Share local models across desktop apps. Manage memory, model residency and startup from a native macOS or Windows interface. Existing Ollama and OpenAI-compatible clients can keep their local address.
+<p align="center">
+  Manage local Ollama models on macOS and Windows.<br>Keep one chat model, code completion and embeddings in memory together.
+</p>
 
-**Download 3.0.0-rc.1 · Pre-release** &nbsp; [Release notes](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1) · [SHA-256](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/SHA256SUMS)
+<p align="center">
+  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="#work-modes">Work modes</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-[![Download macOS for Apple Silicon (DMG)](docs/assets/download-macos.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-arm64.dmg) [![Download Windows x64 (EXE)](docs/assets/download-windows-x64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-x64-setup.exe) [![Download Windows ARM64 (EXE)](docs/assets/download-windows-arm64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-arm64-setup.exe)
+<p align="center">
+  <strong>Download 3.0.0-rc.1</strong> &nbsp;·&nbsp; <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1">Pre-release</a> &nbsp;·&nbsp; <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/SHA256SUMS">SHA-256</a>
+</p>
 
-**Stable release** · [Download macOS 2.3.0 for Apple Silicon](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v2.3.0/Ollama-Residency-Scheduler-2.3.0-arm64.dmg)
+<p align="center">
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-arm64.dmg"><img src="docs/assets/download-macos.svg" height="38" alt="Download macOS for Apple Silicon (DMG)"></a>
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-x64-setup.exe"><img src="docs/assets/download-windows-x64.svg" height="38" alt="Download Windows x64 (EXE)"></a>
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-arm64-setup.exe"><img src="docs/assets/download-windows-arm64.svg" height="38" alt="Download Windows ARM64 (EXE)"></a>
+</p>
 
-The candidate was tested on Apple Silicon and with CPU inference in a Windows 11 ARM64 VM. Native Windows x64 and dedicated GPUs still need testing. The Mac app is ad-hoc signed without notarization. Windows installers are unsigned. See [hardware support](docs/hardware.md) and [test results](docs/validation.md#300-rc1).
+<p align="center">
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v2.3.0/Ollama-Residency-Scheduler-2.3.0-arm64.dmg">Stable macOS 2.3.0 · Apple Silicon</a> &nbsp;·&nbsp; <a href="https://github.com/xyc0609/ollama-model-scheduler/releases">All releases</a>
+</p>
 
-## Windows setup
+<p align="center">
+  <a href="docs/assets/home-en.png"><img src="docs/assets/home-en.png" width="760" alt="Ollama Residency Scheduler on macOS showing Qwen4, Qwen2.5 Coder and BGE-M3 loaded together in Adaptive mode"></a>
+  <br><sub>macOS · 3.0.0-rc.1 &nbsp;|&nbsp; Qwen4 for chat, Qwen2.5 Coder for completion and BGE-M3 for embeddings.</sub>
+</p>
 
-1. Target Windows 10 22H2 or later on x64, or Windows 11 on x64 or ARM64. Use .NET Framework 4.8 on x64 or 4.8.1 on ARM64. Install a matching Node.js 22+ runtime, Ollama for Windows and your models separately. The installer downloads no drivers or models.
-2. Choose the setup file ending in `windows-x64-setup.exe` or `windows-arm64-setup.exe`. It checks architecture, dependencies and startup before installing for the current user. Candidate packages are unsigned. Check the source and SHA-256 before installing.
-3. Choose **Start** on Home. Manual startup is the default. If port 11434 is occupied, choose another loopback port and update your clients. When an existing local Ollama installation is recognized, **Hand over from Ollama** records it for later restoration. Wait for active tasks to finish, then close the original tray app when prompted. The manager never forcibly stops an external instance.
-4. Settings offers sign-in, manual and on-demand startup. On demand, a local connection or a selected process such as `Code.exe` wakes the backend. Closing the window leaves the tray running. Use Home or the tray to switch modes, pause, resume or release idle models. Let active tasks finish before exiting.
-5. Rerun the matching installer to upgrade. **Restore original Ollama** stops scheduling, returns to manual startup and uses the saved handover receipt. Remove the app from Windows Installed apps. Programs live in `%LOCALAPPDATA%\Programs\OllamaResidencyScheduler\app`. Settings and history remain in `%LOCALAPPDATA%\Ollama Residency Scheduler\Data`.
+## Quick start
 
-The dashboard uses decimal GB and separates dedicated and shared memory. Ollama runner measurements show actual placement. Missing readings stay unknown and may limit concurrency or preloading. Registered local keys identify app priority. Check associated apps after moving settings between devices. Windows matches executable names and macOS matches bundle IDs.
+Install **Node.js 22 or later**, **Ollama** and at least one local model first. The scheduler uses the models you already have. Its installers do not bundle model weights or drivers.
 
-## macOS setup
+| Download | Requirements | First launch |
+| --- | --- | --- |
+| **macOS** · Apple Silicon | macOS 14 or later, Ollama.app in Applications | Open the DMG and drag the app into Applications. In **Settings**, select a startup method and choose **Enable AI service** once your clients are idle. |
+| **Windows** · x64 | Windows 10 22H2 or Windows 11, .NET Framework 4.8 | Run the x64 installer for your account. Choose **Start** on Home. |
+| **Windows** · ARM64 | Windows 11, .NET Framework 4.8.1 | Use ARM64 versions of Node.js, Ollama and the installer. Choose **Start** on Home. |
 
-1. On an Apple Silicon Mac running macOS 14 or later, install Ollama.app in Applications, Node.js 22 or later and at least one Ollama model. The disk image contains the manager and its service helpers. Node, Ollama and model weights are installed separately.
-2. Open the arm64 disk image and drag **Ollama Residency Scheduler.app** into Applications. Open Settings and select a startup method. Choose **Enable AI service** when existing clients are idle. An older registered service offers an in-app upgrade.
-3. Start with **Balanced**. Under **Models**, expand a model to edit its name, purpose or classification. To keep a dedicated coding model ready, select an eligible installed model in its editor. A fresh installation starts with no dedicated selection.
-4. Use your AI apps normally. Home shows currently resident models in descending order of runtime memory and reports system memory in decimal GB. Closing the manager leaves the service independent. **Activity** shows release reasons, local times, filters and expandable request details.
+**Pre-release notes** · The Mac app is ad-hoc signed and has no Apple notarization. Windows installers are unsigned. Inference was tested on Apple Silicon and in a Windows 11 ARM64 VM using the CPU. Physical Windows x64 and dedicated GPU inference remain unverified. See [hardware support](docs/hardware.md) and [test results](docs/validation.md#300-rc1).
 
-## Model residency
+### Connect your apps
 
-One main model can share memory with several lightweight models, such as BGE embeddings and a dedicated code completion model. The gateway uses Ollama's reported inventory and live responses to verify concurrency for warm runners. It uses one task at a time when the backend lacks the required evidence or the user selects serial scheduling. Main-model switching confirms the previous runner has unloaded before the next one loads.
+| Client interface | Default base URL |
+| --- | --- |
+| Ollama | `http://127.0.0.1:11434` |
+| OpenAI-compatible | `http://127.0.0.1:11434/v1` |
 
-The scheduler tracks platform memory pressure, model weights, context, measured runner allocations and a system reserve. Pressure can release idle models while other tasks continue. General-purpose helpers go first, followed by embeddings and rerankers, then an idle main model. The dedicated completion model is released only as a last resort under critical pressure and is warmed again after memory stabilizes. Native reranking depends on the installed Ollama version.
+Clients already using the gateway address can keep it. If you change the port, update each client. The scheduler preserves the requested model, context length and inference options. Check [client compatibility](docs/compatibility.md) for OpenCode, Continue in VS Code, AnythingLLM and the Ollama CLI.
 
-| Work mode | Main and ordinary auxiliary models after their last task |
-|---|---|
-| Eco | Release after 3 minutes |
-| Balanced | Release after 15 minutes |
-| Performance | Keep ready while memory permits. A main-model switch can release the previous main model. |
-| Adaptive | Adjust idle time using memory pressure and headroom, power, thermal state, recent use and load cost. |
+<details>
+<summary><strong>Port 11434 is already in use</strong></summary>
 
-Open a model's editor to set its own idle timeout, prefer retention within its eviction tier, release it after a task or keep an eligible lightweight model resident. The system memory protections, main-model limit and startup method apply to every model. Model profiles are stored locally and distinguish measured runner memory from predicted runtime and load peak.
+- **macOS** checks ownership before taking over a supported installation. The default gateway and backend use loopback ports `11434` and `11435`. Check both ports in **Settings → Advanced** if setup stops.
+- **Windows** can use another free loopback port. If Home recognizes the original Ollama installation, choose **Hand over from Ollama**, let active requests finish and close the original tray app when prompted. The scheduler saves the handover information for recovery.
 
-Home, the Mac menu bar and the Windows tray offer scoped releases, pause and resume. Releases drain existing work and protect dedicated completion. Models show a conservative context recommendation based on current headroom. The gateway forwards the client's requested context and inference options.
+</details>
 
-Activity filters performance by model, task and time range, alongside system memory history. Turn on optional preloading in Adaptive mode to use recent, registered caller history when an associated app opens. Advanced settings include task and app priorities, separate queue and load deadlines, and an optional inference deadline. Inference has no deadline by default.
+## Work modes
 
-Choose **Start at login** for a background service without a window, **Start manually** for explicit start and stop, or **Start on demand** and select associated apps. Any mode can be paired with any startup method. On macOS, launchd owns the local socket and a small native observer watches the running application list. An API connection also wakes the service. After the last associated app exits and gateway work finishes, the service releases managed models and exits on an idle check (normally 60–90 seconds). The observer stays available. Separately owned Ollama services keep their own lifecycle.
+Start with **Balanced**. For inline suggestions, open **Models** and choose an eligible model for dedicated code completion. A fresh install leaves this choice to you.
 
-## macOS installation and recovery
+| Mode | When the main model and ordinary helpers are idle |
+| --- | --- |
+| **Eco** | Release after 3 minutes. |
+| **Balanced** | Release after 15 minutes. |
+| **Performance** | Keep models loaded while memory permits. |
+| **Adaptive** | Adjust idle time using memory pressure, power, temperature, recent use and reload cost. |
 
-The default proxy and backend ports are **11434** and **11435**, both on IPv4 loopback. The installer recognizes a supported existing gateway or official Ollama app and checks ownership before handover. A port held by another service produces an error. Settings → Advanced → **Disable and restore original Ollama** requests confirmation and restores the recorded previous setup. **Release memory** keeps the model files on disk.
+**Startup is independent of the work mode.** Start at login, start manually or let a local request or associated app wake the service. Closing the Mac window leaves the service independent. On Windows the manager stays in the tray.
 
-Follow macOS first-open prompts. Previous versions are available on [GitHub Releases](https://github.com/xyc0609/ollama-model-scheduler/releases).
+### How residency works
 
-Settings includes a read-only service diagnosis with a redacted JSON export. **Check for updates** reads GitHub Releases from the app and opens the public download page. Optional stable-release reminders run when the manager is in the foreground. Scheduling works offline.
+- **Switching models** · The scheduler waits for active work to finish and verifies that the previous main model has unloaded before loading the next. Lightweight helpers can stay resident.
+- **Sharing memory** · Code completion, embeddings and rerankers can run alongside one main model. Requests to loaded models can overlap when the backend and memory checks permit it. Otherwise the scheduler runs them in sequence.
+- **Reclaiming memory** · The scheduler releases idle general helpers first, then embeddings and rerankers, then the idle main model. Dedicated completion is the last to go under critical pressure and reloads after memory stabilizes.
 
-Configuration files carry model rules, priorities, residency, work mode, advanced settings and associated apps. An import is validated and the previous configuration can be restored from Settings. App priorities use an optional local caller key that you enter in the client's API key field. Requests without a registered key use their model or task priority. Configuration exports omit those keys.
+<details>
+<summary><strong>Model rules, performance and priorities</strong></summary>
 
-## Build and verify
+**Models** separates file size from measured memory use and estimated load peaks. Set a timeout per model, prefer retention within a release tier, release after use or keep an eligible lightweight model ready. Context suggestions use current memory headroom. Native reranking depends on your Ollama version.
 
-On Windows use the system .NET Framework compiler. Run the matching command on each architecture.
+**Home**, the macOS menu bar and the Windows tray let you pause new work, resume or release idle models. Release actions wait for existing work. The dashboard uses decimal GB. On Windows, dedicated VRAM and shared memory are separate. Missing readings can limit concurrency and preloading.
 
-```powershell
-node scripts/build-windows.mjs x64 --verify
-# On ARM64
-node scripts/build-windows.mjs arm64 --verify
-```
+**Activity** shows release reasons, memory history, queue and load times, time to first token, throughput and success rates. Filter by model, task or time range. Queue, load and inference deadlines are independent. Inference has no deadline by default.
 
-On an Apple Silicon Mac with Apple Command Line Tools and Node 22+, run the following in the project directory.
+**Advanced settings** let you prioritize waiting work and enable optional preloading in Adaptive mode. An app can identify itself with a registered local key in its API key field. Otherwise priority follows the model or task. On-demand startup uses bundle IDs on macOS and executable names such as `Code.exe` on Windows.
+
+</details>
+
+<details>
+<summary><strong>Updates, settings and recovery</strong></summary>
+
+- **Configuration** includes model names, roles, priorities, residency rules, associated apps and advanced settings. The scheduler validates imports and preserves a recovery copy. Exports omit local caller keys. Review app associations when moving between platforms.
+- **macOS** can upgrade an older registered service from the app. **Settings → Advanced → Disable and restore original Ollama** restores the recorded setup. Diagnostics can export a redacted report. Update checks use GitHub Releases. Scheduling works offline.
+- **Windows** upgrades use the matching installer. Choose **Restore original Ollama** after a recorded handover, then use Windows Installed apps to uninstall. The program lives in `%LOCALAPPDATA%\Programs\OllamaResidencyScheduler\app`. Settings and history remain in `%LOCALAPPDATA%\Ollama Residency Scheduler\Data`.
+- **Release memory** keeps model files on disk. On macOS, the on-demand gateway normally stops 60–90 seconds after associated apps close and requests finish. The observer remains available. Independently managed Ollama services keep their own lifecycle.
+
+</details>
+
+## Development
+
+[![Check and build](https://github.com/xyc0609/ollama-model-scheduler/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/xyc0609/ollama-model-scheduler/actions/workflows/check.yml)
+
+[Architecture](docs/architecture.md) · [Hardware](docs/hardware.md) · [Client compatibility](docs/compatibility.md) · [Validation](docs/validation.md) · [Design research (中文)](docs/research.zh-CN.md) · [Contributing](.github/CONTRIBUTING.md) · [MIT license](LICENSE)
+
+<details>
+<summary><strong>Build and verify from source</strong></summary>
+
+Run the shared tests from the repository root with Node.js 22 or later.
 
 ```sh
 node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+```
+
+On an Apple Silicon Mac with Apple Command Line Tools, run the macOS build.
+
+```sh
 bash scripts/build-macos.sh
 ```
 
-Fresh builds appear in `dist/`. If the app in `dist/` is a link to the installed copy, builds stage in `work/build/`. See the [cross-platform verification](docs/validation.md#300-rc1), [architecture](docs/architecture.md), [client coverage](docs/compatibility.md) and [changelog](CHANGELOG.md). MIT licensed.
+On Windows, use the system .NET Framework compiler. Run only the command for your architecture.
+
+```powershell
+node scripts/build-windows.mjs x64 --verify
+node scripts/build-windows.mjs arm64 --verify
+```
+
+Builds go to `dist/`. If the Mac app there links to an installed copy, the macOS script stages the build in `work/build/`.
+
+</details>

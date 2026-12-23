@@ -1,80 +1,138 @@
-# Ollama Residency Scheduler
+<p align="center">
+  <img src="docs/assets/app-icon.png" width="104" height="104" alt="">
+</p>
 
-[English](README.md)
+<h1 align="center">Ollama Residency Scheduler</h1>
 
-让 AI 助手、代码补全和向量检索共用本机模型。在 macOS 或 Windows 原生界面中管理内存、模型驻留和服务启动方式。Ollama 和 OpenAI 兼容客户端可沿用原有本机地址。
+<p align="center">
+  在 macOS 和 Windows 上管理本地 Ollama 模型。<br>让一个主模型与代码补全、向量检索模型同时驻留，按需释放内存。
+</p>
 
-**下载 3.0.0-rc.1 · 预发布版** &nbsp; [版本说明](https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1) · [SHA-256 校验值](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/SHA256SUMS)
+<p align="center">
+  <a href="README.md">English</a> &nbsp;·&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#工作模式">工作模式</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">版本记录</a>
+</p>
 
-[![下载 macOS Apple 芯片版（DMG）](docs/assets/download-macos.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-arm64.dmg) [![下载 Windows x64 版（EXE）](docs/assets/download-windows-x64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-x64-setup.exe) [![下载 Windows ARM64 版（EXE）](docs/assets/download-windows-arm64.svg)](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-arm64-setup.exe)
+<p align="center">
+  <strong>下载 3.0.0-rc.1</strong> &nbsp;·&nbsp; <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/tag/v3.0.0-rc.1">预发布版</a> &nbsp;·&nbsp; <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/SHA256SUMS">SHA-256 校验值</a>
+</p>
 
-**稳定版** · [下载 macOS 2.3.0（Apple 芯片）](https://github.com/xyc0609/ollama-model-scheduler/releases/download/v2.3.0/Ollama-Residency-Scheduler-2.3.0-arm64.dmg)
+<p align="center">
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-arm64.dmg"><img src="docs/assets/download-macos.svg" height="38" alt="下载 macOS Apple 芯片版（DMG）"></a>
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-x64-setup.exe"><img src="docs/assets/download-windows-x64.svg" height="38" alt="下载 Windows x64 版（EXE）"></a>
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v3.0.0-rc.1/Ollama-Residency-Scheduler-3.0.0-rc.1-windows-arm64-setup.exe"><img src="docs/assets/download-windows-arm64.svg" height="38" alt="下载 Windows ARM64 版（EXE）"></a>
+</p>
 
-候选版已在 Apple 芯片 Mac 真机和 Windows 11 ARM64 虚拟机上测试。Windows 测试使用 CPU，x64 真机和独立显卡仍待验证。Mac 应用使用临时签名，未经 Apple 公证。Windows 安装包未签名。详见[硬件兼容性](docs/hardware.md)和[测试记录](docs/validation.md#300-rc1)。
+<p align="center">
+  <a href="https://github.com/xyc0609/ollama-model-scheduler/releases/download/v2.3.0/Ollama-Residency-Scheduler-2.3.0-arm64.dmg">macOS 2.3.0 稳定版 · Apple 芯片</a> &nbsp;·&nbsp; <a href="https://github.com/xyc0609/ollama-model-scheduler/releases">所有版本</a>
+</p>
 
-## Windows 安装与使用
+<p align="center">
+  <a href="docs/assets/home-zh.png"><img src="docs/assets/home-zh.png" width="760" alt="macOS 版首页显示智能模式下同时驻留的 Qwen4、Qwen2.5 Coder 和 BGE-M3"></a>
+  <br><sub>macOS · 3.0.0-rc.1 &nbsp;|&nbsp; Qwen4、Qwen2.5 Coder 和 BGE-M3 同时驻留。</sub>
+</p>
 
-1. 使用与操作系统一致的安装包。目标为 Windows 10 22H2 及以上 x64 和 Windows 11 x64 或 ARM64。x64 需要 .NET Framework 4.8，ARM64 需要 4.8.1。另行安装同架构的 Node.js 22 或以上版本、Windows 版 Ollama 和所需模型。安装程序不会下载模型或驱动。
-2. 打开对应的 `windows-x64-setup.exe` 或 `windows-arm64-setup.exe` 结尾的文件。安装器检查系统、依赖与新程序的启动情况，按当前用户安装。候选包尚未进行 Authenticode 签名，请核对来源和 SHA-256。
-3. 首次默认手动启动。首页选择“启动服务”。若 11434 已被占用，可在设置改用空闲端口并修改客户端地址。若已确认监听程序属于本机 Ollama，首页可记录并接管。请先等原任务结束，再按提示从原应用托盘退出。调度器不会强制停止其他实例。
-4. 设置中可选登录启动、按需或手动。按需启动由本机 API 连接或匹配的进程名触发，例如 `Code.exe`。关闭窗口后保留托盘。可从首页或托盘暂停、恢复、切换工作模式和释放空闲模型。退出托盘前先完成正在执行的任务。
-5. 使用相同架构安装包更新。在首页选“恢复原 Ollama”可停用调度、改回手动并按接管记录恢复原本地服务。卸载使用 Windows 的“已安装的应用”。程序目录为 `%LOCALAPPDATA%\Programs\OllamaResidencyScheduler\app`，配置和记录保留在 `%LOCALAPPDATA%\Ollama Residency Scheduler\Data`。
+## 快速开始
 
-内存显示采用十进制 GB。独立显存与共享内存分开显示。显卡名称和驱动版本不能证明加速可用，实际放置以 Ollama 运行记录为准。无可信采样时显示未知，缺少必要数据时限制并发与预加载。应用级优先级需要本机登记的调用密钥。跨平台导入配置后请核对关联应用名称，Mac 使用应用标识，Windows 使用可执行文件名。
+请先安装 **Node.js 22 或以上版本**、**Ollama**，并准备至少一个本地模型。调度器直接使用已有模型，安装包不包含模型权重或驱动。
 
-## macOS 开始使用
+| 安装包 | 系统要求 | 首次启动 |
+| --- | --- | --- |
+| **macOS** · Apple 芯片 | macOS 14 或以上版本，Ollama.app 位于“应用程序” | 打开 DMG，将应用拖入“应用程序”。在“设置”里选择启动方式，等现有任务完成后点“启用 AI 服务”。 |
+| **Windows** · x64 | Windows 10 22H2 或 Windows 11，.NET Framework 4.8 | 运行 x64 安装包，安装到当前账户。在首页点“启动服务”。 |
+| **Windows** · ARM64 | Windows 11，.NET Framework 4.8.1 | 选择 ARM64 版 Node.js、Ollama 和调度器。安装后在首页点“启动服务”。 |
 
-1. 在 Apple 芯片 Mac 上准备 macOS 14 或以上版本，把 Ollama.app 装到“应用程序”，安装 Node.js 22 或以上版本，并在 Ollama 中准备至少一个模型。安装包包含管理器和服务组件。Node、Ollama 和模型权重需单独安装。
-2. 打开 arm64 安装镜像，将 **Ollama Residency Scheduler.app** 拖到“应用程序”。打开软件的“设置”，选择启动方式，在现有客户端空闲时点“启用 AI 服务”。已注册旧版后台服务的用户可在窗口内更新服务。
-3. 建议从**平衡模式**开始。在“模型”中展开一行，即可编辑显示名称、用途和分类。希望代码补全随时可用时，在符合条件的本地模型编辑页勾选常驻代码补全。新安装由用户指定模型。
-4. 打开常用 AI 软件即可使用。首页按实际运行内存从大到小显示当前驻留模型，以十进制 GB 显示整机内存，并列出等待任务。“运行记录”可查看释放原因、筛选类型、搜索模型和展开详情。关闭管理器窗口后，后台继续处理任务。
+**预发布版说明**　Mac 应用使用临时签名，未经 Apple 公证。Windows 安装包未签名。已在 Apple 芯片 Mac 真机和 Windows 11 ARM64 虚拟机上完成推理验证。Windows 测试使用 CPU，x64 真机和独立显卡推理仍待验证。详见[硬件兼容性](docs/hardware.md)和[测试记录](docs/validation.md#300-rc1)。
 
-## 两个平台的模型驻留
+### 连接客户端
 
-一个主模型可以与多个轻量模型同时驻留，例如 BGE 向量检索和专用代码补全模型。网关通过 Ollama 的驻留清单和真实请求响应验证热 runner 并行。证据不足或开启「串行处理任务」时，每次处理一个任务。切换主模型时，调度器确认旧主模型卸载后再加载新模型。
+| 接口 | 默认地址 |
+| --- | --- |
+| Ollama | `http://127.0.0.1:11434` |
+| OpenAI 兼容接口 | `http://127.0.0.1:11434/v1` |
 
-调度器结合系统内存压力、模型权重、上下文、已观测的 runner 内存和系统安全预留来判断能否加载。内存紧张时，其他活动任务可以继续运行，空闲的普通辅助模型、向量检索或重排序模型、主模型依次释放。专用补全模型仅在严重内存压力下最后释放，内存稳定后自动恢复。原生重排序取决于当前 Ollama 的支持情况。
+已使用上述地址的客户端可以沿用原配置。若更改了端口，请同步更新客户端地址。调度器保留客户端指定的模型、上下文长度和推理参数。有关 OpenCode、VS Code 中的 Continue、AnythingLLM 和 Ollama CLI 的实测范围，请查看[客户端兼容性](docs/compatibility.md)。
 
-| 工作模式 | 主模型和普通辅助模型完成最后一个任务后的行为 |
-|---|---|
-| 节能 | 空闲 3 分钟后释放 |
-| 平衡 | 空闲 15 分钟后释放 |
-| 性能 | 内存充足时持续驻留。切换时可释放旧主模型。 |
-| 智能 | 结合内存压力和余量、供电、热状态、近期使用和加载成本调整驻留时间。 |
+<details>
+<summary><strong>端口 11434 已被占用怎么办？</strong></summary>
 
-可在模型编辑页单独设置空闲时间、优先保留、任务完成后释放，或让符合条件的轻量模型持续驻留。每种策略都受系统内存保护、主模型上限和启动方式约束。本地运行档案分别记录 Ollama 报告的运行内存、预计运行内存和预计加载峰值。
+- **macOS** 会在接管前检查原服务归属。网关和后端默认分别使用本机回环端口 `11434` 和 `11435`。若安装中止，可在“设置 → 高级设置”中核对端口。
+- **Windows** 可改用其他空闲的本机端口。如果首页识别出原有 Ollama，可选择“接管原 Ollama”，等正在运行的任务完成后按提示退出原托盘应用。调度器会保存恢复信息。
 
-首页、Mac 菜单栏和 Windows 托盘可等待活动任务结束后释放非必要模型、仅保留常驻补全，或暂停和恢复接收任务。模型详情按实际可用预算给出安全上下文建议。网关原样转发客户端指定的上下文和推理参数。
+</details>
 
-运行记录支持按模型、任务类型和时间范围查看首 Token、Token/s、加载和排队耗时、成功率、内存历史与估算偏差。高级设置可以开启智能预加载、设置任务和应用优先级，以及分别设置排队、加载和推理超时。推理默认不限时。
+## 工作模式
 
-启动方式可以与任意工作模式组合。**随登录启动**会在登录后启动服务，无需打开窗口。**手动启动**可在设置中开始或停止。**按需自动启动**支持选择本机应用，也支持本地 API 唤醒。在 macOS 上，launchd 保留本机端口，原生轻量监听组件接收应用列表变更。全部关联应用退出且任务结束后，通常在 60 至 90 秒内释放托管模型并停止本次调度会话。监听组件继续等待下一次启动，独立运行的 Ollama 服务保留自己的生命周期。
+初次使用建议选择**平衡模式**。如果希望编辑器随时提供代码补全，可在“模型”中编辑符合条件的模型，将它设为常驻代码补全模型。首次安装时默认不指定。
 
-## macOS 安装与恢复
+| 模式 | 主模型与普通辅助模型空闲后的行为 |
+| --- | --- |
+| **节能** | 空闲 3 分钟后释放。 |
+| **平衡** | 空闲 15 分钟后释放。 |
+| **性能** | 内存充足时持续驻留。 |
+| **智能** | 根据内存压力、供电、温度、近期使用频率和重新加载成本调整驻留时间。 |
 
-默认代理端口为 **11434**，后端端口为 **11435**，仅监听本机 IPv4 回环地址。安装时检查已有服务归属，遇到未知端口占用会提示。设置的“高级设置”可以检查端口和分类限制。“停用并恢复原 Ollama 服务”会先要求确认，再恢复安装时记录的服务。“释放内存”保留磁盘上的模型文件。
+**启动方式与工作模式独立。** 可以随登录启动、手动启动，或由本机请求和关联应用按需唤醒。关闭 Mac 窗口后，服务独立运行。Windows 管理器会留在系统托盘。
 
-首次打开时请按 macOS 提示操作。历史版本可在 [GitHub Releases](https://github.com/xyc0609/ollama-model-scheduler/releases) 查看。
+### 模型何时加载和释放
 
-设置中可运行只读服务诊断并导出脱敏 JSON。版本检查在 App 中读取 GitHub Releases，可查看正式版、预发布版和更新日志，再打开下载页。可选的正式版提醒仅在窗口处于前台时检查。调度可完全离线运行。
+- **切换主模型**　等待当前主模型的任务结束，确认旧模型已卸载后，再加载新模型。内存允许时保留辅助模型。
+- **同时驻留**　一个主模型可与代码补全、向量检索和重排序模型共存。后端能力和内存检查通过后，已加载的模型可并行处理请求。其余情况按顺序执行。
+- **内存紧张**　依次释放空闲的普通辅助模型、向量检索与重排序模型、主模型。只有在内存压力严重时才最后释放常驻补全模型，压力缓解后自动恢复。
 
-配置文件包含模型分类、名称、优先级、驻留规则、调度模式、高级设置和关联应用。导入时验证格式，可在设置恢复上次导入前的配置。需要应用级优先级时，在高级设置登记本机调用密钥，再填入客户端 API 密钥栏。其他请求按模型或任务优先级处理，导出文件省略本机调用密钥。
+<details>
+<summary><strong>模型规则、性能统计与任务优先级</strong></summary>
 
-## 构建与验收
+**模型**页区分文件大小、实测运行内存和预计加载峰值。可单独设置空闲超时、同级优先保留、用完释放，或让符合条件的轻量模型常驻。上下文建议根据实时可用内存计算。原生重排序能力取决于 Ollama 版本。
 
-Windows 使用系统提供的 .NET Framework 编译器。在对应架构上构建并检查安装器。
+**首页、Mac 菜单栏和 Windows 托盘**可暂停接收新任务、恢复调度或释放空闲模型。释放操作会等待已有任务完成。内存采用十进制 GB。Windows 分开显示独立显存和共享内存，缺少可靠读数时可能限制并发和预加载。
 
-```powershell
-node scripts/build-windows.mjs x64 --verify
-# ARM64 系统使用下列命令
-node scripts/build-windows.mjs arm64 --verify
-```
+**运行记录**可按模型、任务及时间范围筛选，查看卸载原因、内存历史、排队和加载耗时、首个 Token 延迟、生成速度与成功率。排队、加载和推理分别设置超时，推理默认不限时。
 
-在配有 Apple 命令行工具和 Node.js 22 或以上版本的 Apple 芯片 Mac 上执行以下命令。
+**高级设置**可调整等待任务的优先级，也能在智能模式下开启预加载。需要按应用识别请求时，先登记本机调用密钥，再填入客户端的 API 密钥栏。没有匹配密钥时按模型或任务类型调度。按需启动在 macOS 上匹配应用标识，在 Windows 上匹配进程名，例如 `Code.exe`。
+
+</details>
+
+<details>
+<summary><strong>更新、配置迁移与恢复</strong></summary>
+
+- **配置文件**包含模型名称、分类、优先级、驻留规则、关联应用和高级选项。导入前会校验格式并保留恢复副本，导出时省略本机调用密钥。跨平台迁移后请核对关联应用。
+- **macOS** 可在应用内升级已注册的旧服务。进入“设置 → 高级设置 → 停用并恢复原 Ollama 服务”可恢复接管前的配置。诊断功能支持导出脱敏报告。检查更新时访问 GitHub Releases，日常调度可离线运行。
+- **Windows** 升级请运行相同架构的安装包。若曾接管原服务，先在首页选择“恢复原 Ollama”，再通过系统的“已安装的应用”卸载。程序位于 `%LOCALAPPDATA%\Programs\OllamaResidencyScheduler\app`，配置和历史记录保留在 `%LOCALAPPDATA%\Ollama Residency Scheduler\Data`。
+- **释放内存**会保留磁盘上的模型文件。macOS 按需模式下，全部关联应用退出且请求结束后，网关通常在 60 至 90 秒内停止，监听组件继续等待唤醒。独立管理的 Ollama 服务保留自己的启停规则。
+
+</details>
+
+## 开发与文档
+
+[![构建与测试](https://github.com/xyc0609/ollama-model-scheduler/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/xyc0609/ollama-model-scheduler/actions/workflows/check.yml)
+
+[架构说明](docs/architecture.md) · [硬件支持](docs/hardware.md) · [客户端兼容性](docs/compatibility.md) · [测试记录](docs/validation.md) · [开源调研](docs/research.zh-CN.md) · [贡献指南](.github/CONTRIBUTING.md) · [MIT 许可证](LICENSE)
+
+<details>
+<summary><strong>从源码构建与验证</strong></summary>
+
+在项目根目录使用 Node.js 22 或以上版本运行共享测试。
 
 ```sh
 node --test --test-timeout=30000 tests/scheduler.test.mjs tests/policy.test.mjs tests/cross-platform.test.mjs
+```
+
+在装有 Apple 命令行工具的 Apple 芯片 Mac 上构建。
+
+```sh
 bash scripts/build-macos.sh
 ```
 
-新项目的构建产物位于 `dist/`。当该目录的 App 已链接到安装位置时，构建暂存至 `work/build/`。参见 [跨平台验证](docs/validation.md#300-rc1)、[架构说明](docs/architecture.md)、[客户端兼容性](docs/compatibility.md)、[开源调研](docs/research.zh-CN.md)和[版本记录](CHANGELOG.md)。项目使用 MIT 许可证。
+Windows 使用系统自带的 .NET Framework 编译器。只需运行与系统架构对应的那一行。
+
+```powershell
+node scripts/build-windows.mjs x64 --verify
+node scripts/build-windows.mjs arm64 --verify
+```
+
+默认输出到 `dist/`。如果其中的 Mac 应用是指向安装位置的符号链接，构建脚本会改用 `work/build/` 暂存。
+
+</details>
